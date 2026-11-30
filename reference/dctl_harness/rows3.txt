@@ -1,0 +1,6 @@
+Logo Grow|tl|mode=0 pattern=16 borderW=0.01 logoScale=0.35
+Logo Grow rev|tl|mode=0 pattern=16 borderW=0.01 logoScale=0.35 reverse=1
+Logo Zoom|tl|mode=0 pattern=17 borderW=0.01 logoScale=0.35
+FX Mosaic|t|mode=5
+Logo (no data)|t|mode=0 pattern=16 borderW=0.02
+Circle SD+field|t|mode=0 pattern=8 sdRaster=1 fieldOff=0.03 borderW=0.02

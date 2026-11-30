@@ -1,0 +1,521 @@
+// =====================================================================
+//  AnalogSEG.dctl  —  Analog vision-mixer & cheesy-DVE transitions
+//  for DaVinci Resolve (DCTL Transition)
+//
+//  SEG section (Grass Valley 100/300, Sony DFS, Panasonic MX50 era):
+//    pattern wipes with positioner, aspect, rotation, softness, border,
+//    pattern modulation, Mix / Additive / NAM / Mix through matte,
+//    star, heart, custom LOGO and custom GRADIENT MAP wipes,
+//    optional SD 601 raster stepping + field offset.
+//
+//  "Hortera" section (MX50 digital effects, Fairlight CVI, Toaster, ADO):
+//    Mosaic, Paint (posterize), Nega flash, Psychedelic colourise,
+//    Kaleidoscope, Multi tiles, Spin Zoom, Card Flip, Page Turn, Ripple.
+//
+//  Custom logos / gradient maps are embedded with seg_pattern.py, which
+//  writes a copy of this file with the data block filled in.
+//
+//  Use: Edit page > Effects > OpenFX > Transitions > DCTL, pick the file.
+//  ZARZA — 2026
+// =====================================================================
+
+DEFINE_UI_PARAMS(mode, Mode, DCTLUI_COMBO_BOX, 0, { M_WIPE, M_MIX, M_ADD, M_NAM, M_DIP, M_MOSAIC, M_PAINT, M_NEGA, M_PSYCHO, M_KALEIDO, M_MULTI, M_SPIN, M_FLIP, M_PAGE, M_RIPPLE }, { Wipe, Mix, Additive Mix, Non Additive Mix, Mix through Matte, FX Mosaic, FX Paint, FX Nega Flash, FX Psychedelic, FX Kaleidoscope, FX Multi, FX Spin Zoom, FX Card Flip, FX Page Turn, FX Ripple })
+DEFINE_UI_PARAMS(pattern, Wipe Pattern, DCTLUI_COMBO_BOX, 0, { P_H, P_V, P_BARN_H, P_BARN_V, P_DIAG, P_CORNER, P_BOX, P_DIAMOND, P_CIRCLE, P_CROSS, P_CLOCK, P_BLINDS_H, P_BLINDS_V, P_MATRIX, P_STAR, P_HEART, P_LOGO_GROW, P_LOGO_ZOOM, P_GRAD }, { Horizontal, Vertical, Barn Door H, Barn Door V, Diagonal, Corner Box, Box, Diamond, Circle Iris, Cross, Clock, Blinds H, Blinds V, Matrix, Star, Heart, Logo Grow, Logo Zoom, Gradient Map })
+DEFINE_UI_PARAMS(reverse, Reverse Pattern, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(posX, Position X, DCTLUI_SLIDER_FLOAT, 0.5, 0.0, 1.0, 0.001)
+DEFINE_UI_PARAMS(posY, Position Y, DCTLUI_SLIDER_FLOAT, 0.5, 0.0, 1.0, 0.001)
+DEFINE_UI_PARAMS(aspect, Aspect, DCTLUI_SLIDER_FLOAT, 1.0, 0.25, 4.0, 0.01)
+DEFINE_UI_PARAMS(rotation, Rotation, DCTLUI_SLIDER_FLOAT, 0.0, -180.0, 180.0, 0.1)
+DEFINE_UI_PARAMS(repeats, Repeats, DCTLUI_SLIDER_INT, 8, 2, 32, 1)
+DEFINE_UI_PARAMS(logoScale, Logo Size, DCTLUI_SLIDER_FLOAT, 0.4, 0.05, 2.0, 0.001)
+DEFINE_UI_PARAMS(soft, Softness, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 0.5, 0.001)
+DEFINE_UI_PARAMS(borderW, Border Width, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 0.2, 0.001)
+DEFINE_UI_PARAMS(borderCol, Border Color, DCTLUI_COLOR_PICKER, 0.75, 0.75, 0.1)
+DEFINE_UI_PARAMS(dipCol, Matte Color, DCTLUI_COLOR_PICKER, 0.0, 0.0, 0.0)
+DEFINE_UI_PARAMS(modAmp, Modulation Amount, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 0.2, 0.001)
+DEFINE_UI_PARAMS(modFreq, Modulation Frequency, DCTLUI_SLIDER_FLOAT, 6.0, 0.0, 40.0, 0.1)
+DEFINE_UI_PARAMS(modDrift, Modulation Drift, DCTLUI_SLIDER_FLOAT, 0.0, -4.0, 4.0, 0.01)
+DEFINE_UI_PARAMS(fxAmount, FX Amount, DCTLUI_SLIDER_FLOAT, 0.5, 0.0, 1.0, 0.001)
+DEFINE_UI_PARAMS(fxCycles, FX Cycles, DCTLUI_SLIDER_FLOAT, 4.0, 0.0, 16.0, 0.01)
+DEFINE_UI_PARAMS(curve, Fader Curve, DCTLUI_COMBO_BOX, 0, { C_LIN, C_S }, { Linear, S Curve })
+DEFINE_UI_PARAMS(sdRaster, SD Raster Stepping, DCTLUI_CHECK_BOX, 0)
+DEFINE_UI_PARAMS(sdStd, SD Standard, DCTLUI_COMBO_BOX, 0, { SD_PAL, SD_NTSC }, { PAL 576i, NTSC 480i })
+DEFINE_UI_PARAMS(fieldOff, Field Offset, DCTLUI_SLIDER_FLOAT, 0.0, 0.0, 0.05, 0.0005)
+
+// @@CUSTOM_DATA_BEGIN  (replaced by seg_pattern.py — do not edit by hand)
+#define CUST_KIND 0          // 0 = none, 1 = logo SDF, 2 = gradient map
+#define CUST_W 1
+#define CUST_H 1
+#define CUST_RANGE 1.0f      // SDF: stored range is [-RANGE, +RANGE] logo units
+#define CUST_MIN 0.0f        // SDF: most negative distance (deepest inside)
+__CONSTANT__ float CUST_DATA[] = { 0.0f };
+// @@CUSTOM_DATA_END
+
+#define TWO_PI 6.28318530718f
+#define PI_F   3.14159265359f
+
+// ================================================================ helpers
+__DEVICE__ float fractf(float x) { return x - _floorf(x); }
+__DEVICE__ float tri(float p)    { return 1.0f - _fabs(2.0f * p - 1.0f); }
+__DEVICE__ float smooth01(float e0, float e1, float x)
+{
+    float t = _saturatef((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+__DEVICE__ float hash2(float x, float y) { return fractf(_sinf(x * 127.1f + y * 311.7f) * 43758.5453f); }
+
+__DEVICE__ float4 lerp4(float4 a, float4 b, float t)
+{
+    return make_float4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                       a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+__DEVICE__ float4 scale4(float4 a, float s)    { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
+__DEVICE__ float4 shade4(float4 a, float s)    { return make_float4(a.x * s, a.y * s, a.z * s, a.w); }
+__DEVICE__ float  luma709(float4 c)            { return 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z; }
+__DEVICE__ float  poster(float c, float n)     { return _floorf(_saturatef(c) * n * 0.9999f) / (n - 1.0f); }
+
+// Bilinear fetch in pixel coordinates (pixel centre = integer), clamped
+__DEVICE__ float4 tap(__TEXTURE__ tR, __TEXTURE__ tG, __TEXTURE__ tB, __TEXTURE__ tA,
+                      int W, int H, float x, float y)
+{
+    x = _clampf(x, 0.0f, (float)(W - 1));
+    y = _clampf(y, 0.0f, (float)(H - 1));
+    int x0 = (int)_floorf(x);
+    int y0 = (int)_floorf(y);
+    int x1 = (x0 + 1 < W) ? x0 + 1 : W - 1;
+    int y1 = (y0 + 1 < H) ? y0 + 1 : H - 1;
+    float fx = x - (float)x0;
+    float fy = y - (float)y0;
+    float4 c00 = make_float4(_tex2D(tR, x0, y0), _tex2D(tG, x0, y0), _tex2D(tB, x0, y0), _tex2D(tA, x0, y0));
+    float4 c10 = make_float4(_tex2D(tR, x1, y0), _tex2D(tG, x1, y0), _tex2D(tB, x1, y0), _tex2D(tA, x1, y0));
+    float4 c01 = make_float4(_tex2D(tR, x0, y1), _tex2D(tG, x0, y1), _tex2D(tB, x0, y1), _tex2D(tA, x0, y1));
+    float4 c11 = make_float4(_tex2D(tR, x1, y1), _tex2D(tG, x1, y1), _tex2D(tB, x1, y1), _tex2D(tA, x1, y1));
+    return lerp4(lerp4(c00, c10, fx), lerp4(c01, c11, fx), fy);
+}
+
+// ---------------------------------------------------- custom data (12-bit, 2 per float)
+__DEVICE__ float custFetch(__CONSTANTREF__ float* data, int x, int y)
+{
+    x = (x < 0) ? 0 : ((x > CUST_W - 1) ? CUST_W - 1 : x);
+    y = (y < 0) ? 0 : ((y > CUST_H - 1) ? CUST_H - 1 : y);
+    int idx  = y * CUST_W + x;
+    int word = (int)data[idx >> 1];
+    int val  = (idx & 1) ? (word >> 12) : (word & 4095);
+    return (float)val / 4095.0f;
+}
+
+__DEVICE__ float custSample(__CONSTANTREF__ float* data, float tx, float ty)
+{
+    float x0 = _floorf(tx);
+    float y0 = _floorf(ty);
+    float fx = tx - x0;
+    float fy = ty - y0;
+    int ix = (int)x0;
+    int iy = (int)y0;
+    float a = custFetch(data, ix, iy);
+    float b = custFetch(data, ix + 1, iy);
+    float c = custFetch(data, ix, iy + 1);
+    float d = custFetch(data, ix + 1, iy + 1);
+    return (a + (b - a) * fx) + ((c + (d - c) * fx) - (a + (b - a) * fx)) * fy;
+}
+
+// Signed distance to the logo, in logo units (logo texture height = 1)
+__DEVICE__ float logoSdf(__CONSTANTREF__ float* data, float2 q)
+{
+    float halfW = 0.5f * (float)CUST_W / (float)CUST_H;
+    float cxq = _clampf(q.x, -halfW, halfW);
+    float cyq = _clampf(q.y, -0.5f, 0.5f);
+    float tx = (cxq / (2.0f * halfW) + 0.5f) * (float)CUST_W - 0.5f;
+    float ty = (cyq + 0.5f) * (float)CUST_H - 0.5f;
+    float s  = (custSample(data, tx, ty) * 2.0f - 1.0f) * CUST_RANGE;
+    float ex = q.x - cxq;
+    float ey = q.y - cyq;
+    return s + _sqrtf(ex * ex + ey * ey);   // continue the field outside the texture
+}
+
+// ---------------------------------------------------- pattern geometry
+__DEVICE__ float2 patXform(float X, float Y, float cx, float cy, float cr, float sr, float asp)
+{
+    float dx = X - cx;
+    float dy = Y - cy;
+    float rx =  dx * cr + dy * sr;
+    float ry = -dx * sr + dy * cr;
+    return make_float2(rx / asp, ry);
+}
+
+// Star: gauge function (scale at which a 5-point star passes through d)
+__DEVICE__ float starGauge(float2 d)
+{
+    float r = _sqrtf(d.x * d.x + d.y * d.y);
+    if (r < 1e-6f) return 0.0f;
+    float a   = _atan2f(-d.y, d.x) - 0.5f * PI_F;     // a point straight up
+    float seg = TWO_PI / 5.0f;
+    float th  = fractf(a / seg) * seg;
+    if (th > 0.5f * seg) th = seg - th;               // 0 = outer tip, pi/5 = inner notch
+    const float ri = 0.382f;
+    float e1x = ri * _cosf(PI_F / 5.0f) - 1.0f;
+    float e1y = ri * _sinf(PI_F / 5.0f);
+    float ux = _cosf(th);
+    float uy = _sinf(th);
+    float t  = e1y / (ux * e1y - uy * e1x);
+    return r / t;
+}
+
+// Heart: gauge via bisection on the implicit (x^2+y^2-1)^3 - x^2 y^3 = 0
+__DEVICE__ float heartGauge(float2 d)
+{
+    float r = _sqrtf(d.x * d.x + d.y * d.y);
+    if (r < 1e-6f) return 0.0f;
+    float ux = d.x / r;
+    float uy = -d.y / r;                              // y up
+    float lo = 0.0f;
+    float hi = 2.0f;
+    for (int i = 0; i < 18; i++) {
+        float t  = 0.5f * (lo + hi);
+        float q  = t * t - 1.0f;
+        float F  = q * q * q - t * t * t * t * t * ux * ux * uy * uy * uy;
+        if (F < 0.0f) lo = t; else hi = t;
+    }
+    return r / (0.5f * (lo + hi));
+}
+
+__DEVICE__ int patKind(int pat)   // 0 linear, 1 radial (min = 0), 2 logo sdf
+{
+    if (pat == P_H || pat == P_V || pat == P_DIAG || pat == P_CORNER ||
+        pat == P_BLINDS_H || pat == P_BLINDS_V) return 0;
+    if (pat == P_LOGO_GROW) return 2;
+    return 1;
+}
+
+// Raw pattern value. Small values are revealed first.
+__DEVICE__ float shapeF(int pat, float2 d, float ls, __CONSTANTREF__ float* data)
+{
+    float ax = _fabs(d.x);
+    float ay = _fabs(d.y);
+    if (pat == P_H || pat == P_BLINDS_V) return d.x;
+    if (pat == P_V || pat == P_BLINDS_H) return d.y;
+    if (pat == P_DIAG)    return d.x + d.y;
+    if (pat == P_CORNER)  return _fmaxf(d.x, d.y);
+    if (pat == P_BARN_H)  return ax;
+    if (pat == P_BARN_V)  return ay;
+    if (pat == P_BOX)     return _fmaxf(ax, ay);
+    if (pat == P_DIAMOND) return ax + ay;
+    if (pat == P_CIRCLE)  return _sqrtf(d.x * d.x + d.y * d.y);
+    if (pat == P_CROSS)   return _fminf(ax, ay);
+    if (pat == P_STAR)    return starGauge(d);
+    if (pat == P_HEART)   return heartGauge(d);
+    if (pat == P_LOGO_GROW) return logoSdf(data, make_float2(d.x / ls, d.y / ls)) * ls;
+    return 0.0f;
+}
+
+__DEVICE__ float tangentC(int pat, float2 d)
+{
+    if (pat == P_H || pat == P_BLINDS_V || pat == P_BARN_H) return d.y;
+    if (pat == P_V || pat == P_BLINDS_H || pat == P_BARN_V) return d.x;
+    if (pat == P_DIAG)   return (d.x - d.y) * 0.7071f;
+    if (pat == P_CORNER) return d.x + d.y;
+    if (pat == P_CLOCK)  return _sqrtf(d.x * d.x + d.y * d.y);
+    if (pat == P_MATRIX || pat == P_GRAD) return d.x;
+    return _atan2f(d.y, d.x) / TWO_PI;   // radial: freq = lobes
+}
+
+// ================================================================ entry
+__DEVICE__ float4 transition(int p_Width, int p_Height, int p_X, int p_Y,
+                             __TEXTURE__ p_FromTexR, __TEXTURE__ p_FromTexG, __TEXTURE__ p_FromTexB, __TEXTURE__ p_FromTexA,
+                             __TEXTURE__ p_ToTexR, __TEXTURE__ p_ToTexG, __TEXTURE__ p_ToTexB, __TEXTURE__ p_ToTexA)
+{
+#define TAPA(x, y) tap(p_FromTexR, p_FromTexG, p_FromTexB, p_FromTexA, p_Width, p_Height, (x), (y))
+#define TAPB(x, y) tap(p_ToTexR, p_ToTexG, p_ToTexB, p_ToTexA, p_Width, p_Height, (x), (y))
+
+    const float4 A = make_float4(_tex2D(p_FromTexR, p_X, p_Y), _tex2D(p_FromTexG, p_X, p_Y),
+                                 _tex2D(p_FromTexB, p_X, p_Y), _tex2D(p_FromTexA, p_X, p_Y));
+    const float4 B = make_float4(_tex2D(p_ToTexR, p_X, p_Y), _tex2D(p_ToTexG, p_X, p_Y),
+                                 _tex2D(p_ToTexB, p_X, p_Y), _tex2D(p_ToTexA, p_X, p_Y));
+
+    float p = _saturatef(TRANSITION_PROGRESS);
+    if (curve == C_S) p = p * p * (3.0f - 2.0f * p);
+
+    const float W = (float)p_Width;
+    const float H = (float)p_Height;
+    const float fa = W / H;                       // frame aspect
+    const float X = ((float)p_X + 0.5f) / H;      // frame units, height = 1
+    const float Y = ((float)p_Y + 0.5f) / H;
+    const float cx = posX * fa;
+    const float cy = posY;
+    const float4 Bd = make_float4(borderCol.x, borderCol.y, borderCol.z, 1.0f);
+    const float4 Mt = make_float4(dipCol.x, dipCol.y, dipCol.z, 1.0f);
+
+    // ============================================== classic mixes
+    if (mode == M_MIX) return lerp4(A, B, p);
+
+    if (mode == M_ADD || mode == M_NAM) {
+        float gA = _fminf(1.0f, 2.0f * (1.0f - p));
+        float gB = _fminf(1.0f, 2.0f * p);
+        float4 a = scale4(A, gA);
+        float4 b = scale4(B, gB);
+        if (mode == M_ADD)
+            return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, _fmaxf(A.w, B.w));
+        return (luma709(b) > luma709(a)) ? make_float4(b.x, b.y, b.z, B.w)
+                                         : make_float4(a.x, a.y, a.z, A.w);
+    }
+
+    if (mode == M_DIP)
+        return (p < 0.5f) ? lerp4(A, Mt, p * 2.0f) : lerp4(Mt, B, p * 2.0f - 1.0f);
+
+    // ============================================== hortera FX bank
+    if (mode == M_MOSAIC) {                       // Panasonic MX50 "Mosaic"
+        float ks = _floorf(tri(p) * 8.0f + 0.5f) / 8.0f;   // stepped, like the hardware
+        float bs = 1.0f + ks * fxAmount * 0.25f * H;
+        float bx = (_floorf((float)p_X / bs) + 0.5f) * bs - 0.5f;
+        float by = (_floorf((float)p_Y / bs) + 0.5f) * bs - 0.5f;
+        return lerp4(TAPA(bx, by), TAPB(bx, by), smooth01(0.45f, 0.55f, p));
+    }
+
+    if (mode == M_PAINT) {                        // "Paint" = posterization
+        float lv = 2.0f + _floorf((1.0f - fxAmount) * 6.0f + 0.5f);
+        float n  = _floorf(64.0f - tri(p) * (64.0f - lv) + 0.5f);
+        float4 c = lerp4(A, B, smooth01(0.4f, 0.6f, p));
+        return make_float4(poster(c.x, n), poster(c.y, n), poster(c.z, n), c.w);
+    }
+
+    if (mode == M_NEGA) {                         // negative flash hides the cut
+        float wd = 0.04f + 0.4f * fxAmount;
+        float fl = smooth01(0.5f - wd, 0.5f, p) * (1.0f - smooth01(0.5f, 0.5f + wd, p));
+        float4 c = (p < 0.5f) ? A : B;
+        return lerp4(c, make_float4(1.0f - c.x, 1.0f - c.y, 1.0f - c.z, c.w), fl);
+    }
+
+    if (mode == M_PSYCHO) {                       // Fairlight CVI-style colourise
+        float4 c = lerp4(A, B, smooth01(0.35f, 0.65f, p));
+        float h  = luma709(c) * fxCycles + p * 2.0f;
+        h = _floorf(h * 8.0f) / 8.0f;             // banded palette
+        float4 rb = make_float4(0.5f + 0.5f * _cosf(TWO_PI * h),
+                                0.5f + 0.5f * _cosf(TWO_PI * (h + 0.333f)),
+                                0.5f + 0.5f * _cosf(TWO_PI * (h + 0.667f)), c.w);
+        float k = _saturatef(tri(p) * 2.0f) * _saturatef(fxAmount * 2.0f);
+        return lerp4(c, rb, k);
+    }
+
+    if (mode == M_KALEIDO) {                      // CVI mirror / kaleidoscope
+        float N   = _fmaxf(2.0f, _floorf(fxCycles + 0.5f));
+        float dx  = X - cx;
+        float dy  = Y - cy;
+        float r   = _sqrtf(dx * dx + dy * dy) * (1.0f - 0.3f * fxAmount * tri(p));
+        float a   = _atan2f(dy, dx) + p * PI_F * fxAmount;
+        float seg = TWO_PI / N;
+        a = fractf(a / seg) * seg;
+        if (a > 0.5f * seg) a = seg - a;
+        float kx = (cx + r * _cosf(a)) * H - 0.5f;
+        float ky = (cy + r * _sinf(a)) * H - 0.5f;
+        float m  = smooth01(0.4f, 0.6f, p);
+        float4 K  = lerp4(TAPA(kx, ky), TAPB(kx, ky), m);
+        float4 Pl = lerp4(A, B, m);
+        return lerp4(Pl, K, _saturatef(tri(p) * 2.5f));
+    }
+
+    if (mode == M_MULTI) {                        // MX50 "Multi" 1/4, 1/9, 1/16...
+        float maxN = _clampf(_floorf(fxCycles + 0.5f), 2.0f, 8.0f);
+        float n  = 1.0f + _floorf(tri(p) * (maxN - 1.0f) + 0.5f);
+        float u  = X / fa * n;
+        float v  = Y * n;
+        float ti = _floorf(u);
+        float tj = _floorf(v);
+        float lu = u - ti;
+        float lv = v - tj;
+        float ts = 0.3f + 0.4f * hash2(ti, tj);
+        if (borderW > 0.0f && n > 1.0f) {
+            float lw = borderW * 0.25f * H;
+            float du = _fminf(lu, 1.0f - lu) * W / n;
+            float dv = _fminf(lv, 1.0f - lv) * H / n;
+            if (_fminf(du, dv) < lw) return Bd;
+        }
+        float sx = lu * W - 0.5f;
+        float sy = lv * H - 0.5f;
+        return (p > ts) ? TAPB(sx, sy) : TAPA(sx, sy);
+    }
+
+    if (mode == M_SPIN) {                         // Toaster / DVE squeeze & spin
+        float s = 1.0f - p;
+        if (s < 1e-4f) return B;
+        float ang = p * fxCycles * TWO_PI;
+        float ccx = 0.5f * fa + (cx - 0.5f * fa) * p;
+        float ccy = 0.5f + (cy - 0.5f) * p;
+        float dx  = X - ccx;
+        float dy  = Y - ccy;
+        float ca  = _cosf(-ang);
+        float sa  = _sinf(-ang);
+        float ax  = 0.5f * fa + (dx * ca - dy * sa) / s;
+        float ay  = 0.5f      + (dx * sa + dy * ca) / s;
+        if (ax >= 0.0f && ax <= fa && ay >= 0.0f && ay <= 1.0f)
+            return TAPA(ax * H - 0.5f, ay * H - 0.5f);
+        float m = borderW * 0.5f;
+        if (ax >= -m && ax <= fa + m && ay >= -m && ay <= 1.0f + m) return Bd;
+        return B;
+    }
+
+    if (mode == M_FLIP) {                         // ADO-style card flip with perspective
+        float phi = p * PI_F;
+        float Dc  = 1.0f + (1.0f - fxAmount) * 4.0f;
+        float x   = X - 0.5f * fa;
+        float y   = Y - 0.5f;
+        float cph = _cosf(phi);
+        float sph = _sinf(phi);
+        float den = cph - x * sph / Dc;
+        if (_fabs(den) < 1e-5f) return Mt;
+        float Xc = x / den;
+        float t  = 1.0f + Xc * sph / Dc;
+        float Yc = y * t;
+        if (t <= 0.0f || _fabs(Xc) > 0.5f * fa || _fabs(Yc) > 0.5f) return Mt;
+        float sh = 0.55f + 0.45f * _fabs(cph);
+        if (p < 0.5f) return shade4(TAPA((Xc + 0.5f * fa) * H - 0.5f, (Yc + 0.5f) * H - 0.5f), sh);
+        return shade4(TAPB((-Xc + 0.5f * fa) * H - 0.5f, (Yc + 0.5f) * H - 0.5f), sh);
+    }
+
+    if (mode == M_PAGE) {                         // DVE page turn (cylinder curl)
+        float th = rotation * (TWO_PI / 360.0f);
+        float dxr = _cosf(th);
+        float dyr = _sinf(th);
+        float c0 = 0.0f;
+        float c1 = fa * dxr;
+        float c2 = dyr;
+        float c3 = fa * dxr + dyr;
+        float smin = _fminf(_fminf(c0, c1), _fminf(c2, c3));
+        float smax = _fmaxf(_fmaxf(c0, c1), _fmaxf(c2, c3));
+        float R = 0.03f + 0.25f * fxAmount;
+        float L = smin + p * (smax + R - smin);
+        float s = X * dxr + Y * dyr;
+        float d = s - L;
+        if (d < -R) {
+            float shadow = smooth01(-R - 0.12f, -R, d);
+            return shade4(B, 1.0f - 0.45f * shadow);
+        }
+        float so;
+        if (d >= 0.0f) {
+            so = L - (d + PI_F * R);              // flap lying back over the page?
+            if (so >= smin) {
+                float4 pg = TAPA((X + dxr * (so - s)) * H - 0.5f, (Y + dyr * (so - s)) * H - 0.5f);
+                return shade4(lerp4(pg, make_float4(0.92f, 0.92f, 0.9f, 1.0f), 0.65f), 0.9f);
+            }
+            return A;
+        }
+        float z   = -d / R;
+        float th1 = _atan2f(z, _sqrtf(_fmaxf(0.0f, 1.0f - z * z)));
+        float th2 = PI_F - th1;
+        so = L - th2 * R;                         // upper (back) layer of the curl
+        if (so >= smin) {
+            float4 pg = TAPA((X + dxr * (so - s)) * H - 0.5f, (Y + dyr * (so - s)) * H - 0.5f);
+            return shade4(lerp4(pg, make_float4(0.92f, 0.92f, 0.9f, 1.0f), 0.65f), 0.7f + 0.3f * _sinf(th1));
+        }
+        so = L - th1 * R;                         // lower (front) layer
+        if (so >= smin) {
+            float4 pg = TAPA((X + dxr * (so - s)) * H - 0.5f, (Y + dyr * (so - s)) * H - 0.5f);
+            return shade4(pg, 0.65f + 0.35f * _cosf(th1));
+        }
+        return B;
+    }
+
+    if (mode == M_RIPPLE) {                       // super-warp ripple
+        float dx  = X - cx;
+        float dy  = Y - cy;
+        float r   = _sqrtf(dx * dx + dy * dy);
+        float amp = fxAmount * 0.04f * tri(p);
+        float wv  = _sinf(TWO_PI * (r * fxCycles * 2.0f - p * 3.0f));
+        float ox  = (r > 1e-5f) ? dx / r * amp * wv : 0.0f;
+        float oy  = (r > 1e-5f) ? dy / r * amp * wv : 0.0f;
+        float sx  = (X + ox) * H - 0.5f;
+        float sy  = (Y + oy) * H - 0.5f;
+        return lerp4(TAPA(sx, sy), TAPB(sx, sy), smooth01(0.3f, 0.7f, p));
+    }
+
+    // ============================================== pattern wipe
+    int pat = pattern;
+    if ((pat == P_LOGO_GROW || pat == P_LOGO_ZOOM) && CUST_KIND != 1) pat = P_STAR;
+    if (pat == P_GRAD && CUST_KIND != 2) pat = P_H;
+
+    float u = X / fa;
+    float v = Y;
+    if (sdRaster) {
+        float lines = (sdStd == SD_PAL) ? 576.0f : 480.0f;
+        float row = _floorf(v * lines);
+        u = (_floorf(u * 720.0f) + 0.5f) / 720.0f;
+        v = (row + 0.5f) / lines;
+        if (fractf(row * 0.5f) > 0.25f) p = _saturatef(p - fieldOff);
+    }
+    const float Xq = u * fa;
+    const float Yq = v;
+
+    const float rr = rotation * (TWO_PI / 360.0f);
+    const float cr = _cosf(rr);
+    const float sr = _sinf(rr);
+    float2 d = patXform(Xq, Yq, cx, cy, cr, sr, aspect);
+    const float s = _fmaxf(soft, 1e-4f);
+    float kO;
+    float kB;
+
+    if (pat == P_LOGO_ZOOM) {
+        // Logo scales up from nothing, then dilates to swallow the frame
+        float zs = logoScale * 12.0f * p * p;
+        float g  = smooth01(0.55f, 1.0f, p) * (fa + 2.5f);
+        float e  = 1e6f;
+        if (zs > 1e-5f) e = logoSdf(CUST_DATA, make_float2(d.x / zs, d.y / zs)) * zs - g;
+        if (reverse) e = -e;   // inverted key: B outside the logo (use with care)
+        kO = _saturatef(-e / s);
+        kB = _saturatef((-e - borderW) / s);
+    } else {
+        float w;
+        if (pat == P_CLOCK) {
+            w = fractf(_atan2f(d.x, -d.y) / TWO_PI);
+        } else if (pat == P_MATRIX) {
+            float n  = (float)repeats;
+            float2 q = patXform(Xq, Yq, 0.0f, 0.0f, cr, sr, aspect);
+            w = _fmaxf(_fabs(fractf(q.x * n) - 0.5f), _fabs(fractf(q.y * n) - 0.5f)) * 2.0f;
+        } else if (pat == P_GRAD) {
+            w = custSample(CUST_DATA, u * (float)CUST_W - 0.5f, v * (float)CUST_H - 0.5f);
+        } else {
+            // Normalise against points around the frame edge so the wipe
+            // starts and ends exactly at 0 / 1 whatever pos / rot / aspect.
+            float f    = shapeF(pat, d, logoScale, CUST_DATA);
+            float fmax = -1e9f;
+            float fmin =  1e9f;
+            for (int i = 0; i < 16; i++) {
+                float t  = (float)i * 0.25f;
+                float side = _floorf(t);
+                float l  = t - side;
+                float ex = (side == 0.0f) ? l * fa : ((side == 1.0f) ? fa : ((side == 2.0f) ? (1.0f - l) * fa : 0.0f));
+                float ey = (side == 0.0f) ? 0.0f : ((side == 1.0f) ? l : ((side == 2.0f) ? 1.0f : 1.0f - l));
+                float fe = shapeF(pat, patXform(ex, ey, cx, cy, cr, sr, aspect), logoScale, CUST_DATA);
+                fmax = _fmaxf(fmax, fe);
+                fmin = _fminf(fmin, fe);
+            }
+            int kind = patKind(pat);
+            if (kind == 1) fmin = 0.0f;
+            if (kind == 2) {
+                // First 35% of the move draws the logo itself (inside the
+                // letters), the rest grows its outline out to the frame edge.
+                fmin = CUST_MIN * logoScale;
+                w = (f < 0.0f) ? 0.35f * (f - fmin) / _fmaxf(-fmin, 1e-6f)
+                               : 0.35f + 0.65f * f / _fmaxf(fmax, 1e-6f);
+                w = _saturatef(w);
+            } else {
+                w = _saturatef((f - fmin) / _fmaxf(fmax - fmin, 1e-6f));
+            }
+            if (pat == P_BLINDS_H || pat == P_BLINDS_V)
+                w = fractf(w * (float)repeats * 0.9999f);
+        }
+
+        if (reverse) w = 1.0f - w;
+
+        if (modAmp > 0.0f) {
+            float tc = tangentC(pat, d);
+            w += modAmp * _sinf(TWO_PI * (modFreq * tc + modDrift * p));
+            w = (w + modAmp) / (1.0f + 2.0f * modAmp);
+        }
+
+        const float t = p * (1.0f + s + borderW);
+        kO = _saturatef((t - w) / s);
+        kB = _saturatef((t - borderW - w) / s);
+    }
+
+    float4 out = lerp4(A, Bd, kO);
+    return lerp4(out, B, kB);
+}

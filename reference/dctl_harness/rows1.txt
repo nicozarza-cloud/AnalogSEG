@@ -1,0 +1,8 @@
+Star|t|mode=0 pattern=14 borderW=0.02
+Heart|t|mode=0 pattern=15 borderW=0.02 soft=0.01
+Logo Grow|tl|mode=0 pattern=16 borderW=0.015 logoScale=0.35
+Logo Zoom|tl|mode=0 pattern=17 borderW=0.01 logoScale=0.35
+Gradient Map|tg|mode=0 pattern=18 soft=0.05
+FX Mosaic|t|mode=5
+FX Paint|t|mode=6
+FX Nega Flash|t|mode=7

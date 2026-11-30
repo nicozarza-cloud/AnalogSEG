@@ -1,0 +1,7 @@
+FX Psychedelic|t|mode=8
+FX Kaleidoscope|t|mode=9 fxCycles=6
+FX Multi|t|mode=10 borderW=0.02
+FX Spin Zoom|t|mode=11 fxCycles=1 borderW=0.02
+FX Card Flip|t|mode=12
+FX Page Turn|t|mode=13 rotation=20
+FX Ripple|t|mode=14 fxCycles=4

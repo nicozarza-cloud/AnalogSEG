@@ -1,0 +1,4 @@
+build/
+reference/dctl_harness/gen.c
+reference/dctl_harness/t
+*.ppm
