@@ -17,6 +17,7 @@ enum SegPattern {
 enum SegCurve { C_LIN = 0, C_S = 1 };
 enum SegSdStd { SD_PAL = 0, SD_NTSC = 1 };
 enum SegCustKind { CUST_NONE = 0, CUST_LOGO = 1, CUST_GRAD = 2 };
+enum SegTrailBlend { TB_LIGHTEN = 0, TB_ADD = 1, TB_AVERAGE = 2 };
 
 struct SegParams {
     // --- user parameters (names/defaults mirror AnalogSEG.dctl)

@@ -39,7 +39,7 @@ target_link_libraries(AnalogSEGSpike PRIVATE pthread)
 add_ofx_bundle(AnalogSEGSpike AnalogSEGSpike)
 
 # ---------------------------------------------------------------- core
-add_library(segcore STATIC src/cpu/render_cpu.cpp)
+add_library(segcore STATIC src/cpu/render_cpu.cpp src/cpu/temporal.cpp)
 target_include_directories(segcore PUBLIC src/core src/cpu)
 target_link_libraries(segcore PUBLIC pthread)
 
@@ -64,3 +64,6 @@ target_link_libraries(AnalogSEG PRIVATE segcore)
 add_ofx_bundle(AnalogSEG AnalogSEG)
 add_executable(bench_cpu tests/bench_cpu.cpp)
 target_link_libraries(bench_cpu PRIVATE segcore)
+add_executable(test_temporal tests/test_temporal.cpp)
+target_link_libraries(test_temporal PRIVATE segcore)
+add_test(NAME temporal COMMAND test_temporal)

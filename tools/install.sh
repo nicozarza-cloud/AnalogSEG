@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Copy built .ofx.bundle(s) into the system OFX plugin dir. Resolve must be restarted afterwards.
+# Install built .ofx.bundle(s) into the system OFX plugin dir. Restart Resolve afterwards.
+# The binary is replaced by rename (never overwritten in place) so a running Resolve
+# that has the old one mapped doesn't crash.
 # One-time setup (needs sudo) so later installs don't:
 #   sudo mkdir -p /usr/OFX/Plugins/<Name>.ofx.bundle && sudo chown -R $USER /usr/OFX/Plugins/<Name>.ofx.bundle
 set -euo pipefail
@@ -8,8 +10,11 @@ if [[ "$(uname)" == Darwin ]]; then DEST=/Library/OFX/Plugins; else DEST=/usr/OF
 for b in "${@:-AnalogSEG}"; do
   src="$BUILD/$b.ofx.bundle"
   [[ -d "$src" ]] || { echo "missing $src"; exit 1; }
-  mkdir -p "$DEST/$b.ofx.bundle"
-  cp -r "$src/." "$DEST/$b.ofx.bundle/"
+  (cd "$src" && find . -type f) | while read -r f; do
+    mkdir -p "$(dirname "$DEST/$b.ofx.bundle/$f")"
+    cp "$src/$f" "$DEST/$b.ofx.bundle/$f.tmp.$$"
+    mv -f "$DEST/$b.ofx.bundle/$f.tmp.$$" "$DEST/$b.ofx.bundle/$f"
+  done
   echo "installed $DEST/$b.ofx.bundle"
 done
-echo "Restart DaVinci Resolve to reload the plugin."
+pgrep -f /opt/resolve/bin/resolve >/dev/null && echo "Resolve is running: restart it to load the new build." || true

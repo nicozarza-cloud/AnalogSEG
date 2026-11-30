@@ -1,13 +1,18 @@
 // AnalogSEG — OFX transition plugin (Resolve). Phase 1: CPU renderer.
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "ofxsImageEffect.h"
 #include "render_cpu.h"
 #include "seg_params.h"
+#include "temporal.h"
 
 #define kPluginName "AnalogSEG"
 #define kPluginGrouping "AnalogSEG"
@@ -17,6 +22,31 @@
 #define kVersionMinor 1
 
 namespace {
+
+// Debug log: ANALOGSEG_LOG=/path in the environment, or create /tmp/AnalogSEG.log to enable.
+void dbg(const char* fmt, ...)
+{
+    static const char* envPath = std::getenv("ANALOGSEG_LOG");
+    const char* path = envPath ? envPath : "/tmp/AnalogSEG.log";
+    if (!envPath) {
+        FILE* probe = std::fopen(path, "r");
+        if (!probe) return;
+        std::fclose(probe);
+    }
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    FILE* f = std::fopen(path, "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(f, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', f);
+    std::fclose(f);
+}
+
+const char* const kTfxLabels[TFX_COUNT] = {"None", "Trail / After Image", "Video Feedback", "Echo Multi"};
+const char* const kBlendLabels[] = {"Lighten", "Add", "Average"};
 
 const char* const kModeLabels[M_COUNT] = {
     "Wipe", "Mix", "Additive Mix", "Non Additive Mix", "Mix through Matte",
@@ -60,12 +90,31 @@ public:
         sdRaster_ = fetchBooleanParam("sdRaster");
         sdStd_ = fetchChoiceParam("sdStd");
         fieldOff_ = fetchDoubleParam("fieldOff");
+        strobe_ = fetchBooleanParam("strobe");
+        strobeN_ = fetchIntParam("strobeN");
+        tfx_ = fetchChoiceParam("tfx");
+        tLen_ = fetchIntParam("trailLen");
+        tStep_ = fetchIntParam("trailStep");
+        tDecay_ = fetchDoubleParam("trailDecay");
+        tBlend_ = fetchChoiceParam("trailBlend");
+        cleanEnds_ = fetchBooleanParam("cleanEnds");
+        fbZoom_ = fetchDoubleParam("fbZoom");
+        fbRot_ = fetchDoubleParam("fbRotate");
+        fbOffX_ = fetchDoubleParam("fbOffX");
+        fbOffY_ = fetchDoubleParam("fbOffY");
+        fbHue_ = fetchDoubleParam("fbHue");
     }
 
     void render(const OFX::RenderArguments& args) override;
+    void purgeCaches() override { engine_.clear(); }
+    void changedParam(const OFX::InstanceChangedArgs&, const std::string& name) override
+    {
+        if (name == "clearCache") engine_.clear();
+    }
 
 private:
     SegParams gatherParams(double t);
+    TemporalSettings gatherTemporal(double t);
 
     OFX::Clip *dst_, *from_, *to_;
     OFX::DoubleParam *transition_, *posX_, *posY_, *aspect_, *rotation_, *logoScale_, *soft_, *borderW_;
@@ -74,7 +123,31 @@ private:
     OFX::BooleanParam *exactEnds_, *reverse_, *sdRaster_;
     OFX::IntParam* repeats_;
     OFX::RGBParam *borderCol_, *dipCol_;
+    OFX::BooleanParam *strobe_, *cleanEnds_;
+    OFX::IntParam *strobeN_, *tLen_, *tStep_;
+    OFX::ChoiceParam *tfx_, *tBlend_;
+    OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_;
+    TemporalEngine engine_;
 };
+
+TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
+{
+    TemporalSettings ts;
+    ts.strobe = strobe_->getValueAtTime(t) ? 1 : 0;
+    ts.strobeN = strobeN_->getValueAtTime(t);
+    tfx_->getValueAtTime(t, ts.fx);
+    ts.length = tLen_->getValueAtTime(t);
+    ts.step = std::max(1, tStep_->getValueAtTime(t));
+    ts.decay = (float)tDecay_->getValueAtTime(t);
+    tBlend_->getValueAtTime(t, ts.blend);
+    ts.cleanEnds = cleanEnds_->getValueAtTime(t) ? 1 : 0;
+    ts.fbZoom = (float)fbZoom_->getValueAtTime(t);
+    ts.fbRotate = (float)fbRot_->getValueAtTime(t);
+    ts.fbOffX = (float)fbOffX_->getValueAtTime(t);
+    ts.fbOffY = (float)fbOffY_->getValueAtTime(t);
+    ts.fbHue = (float)fbHue_->getValueAtTime(t);
+    return ts;
+}
 
 SegParams AnalogSEGPlugin::gatherParams(double t)
 {
@@ -145,6 +218,21 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     if (!ia) {
         for (int y = rw.y1; y < rw.y2; ++y)
             std::memset(out + (long)(y - db.y1) * outStride + (rw.x1 - db.x1) * 4, 0, sizeof(float) * 4 * (rw.x2 - rw.x1));
+        return;
+    }
+
+    const TemporalSettings ts = gatherTemporal(t);
+    if (ts.active()) {
+        const OfxRangeD fr = dst_->getFrameRange();
+        const int tFirst = (int)std::lround(fr.min), tLast = (int)std::lround(fr.max);
+        FrameView fv{static_cast<const float*>(ia->getPixelData()), static_cast<const float*>(ib->getPixelData()),
+                     ia->getRowBytes() / (int)sizeof(float), ib->getRowBytes() / (int)sizeof(float)};
+        engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); }, fv, W, H, 1,
+                       nullptr, out, outStride);
+        const TemporalEngine::Stats st = engine_.lastStats();
+        dbg("t=%.1f range=[%d,%d] seq=%d fx=%d strobe=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
+            t, tFirst, tLast, (int)args.sequentialRenderStatus, ts.fx, ts.strobe, st.srcKey, st.echoesUsed,
+            st.echoesMissing, st.baseRenders, engine_.bytes() >> 20);
         return;
     }
 
@@ -316,6 +404,44 @@ public:
         page->addChild(*defBool(d, gAn, "sdRaster", "SD Raster Stepping", false));
         page->addChild(*defChoice(d, gAn, "sdStd", "SD Standard", kSd, 2, SD_PAL));
         page->addChild(*defDouble(d, gAn, "fieldOff", "Field Offset", 0.0, 0, 0.05));
+
+        auto defInt = [&](OFX::GroupParamDescriptor* grp, const char* name, const char* label, int def, int mn, int mx,
+                          const char* hint) {
+            OFX::IntParamDescriptor* p = d.defineIntParam(name);
+            p->setLabels(label, label, label);
+            p->setScriptName(name);
+            p->setHint(hint);
+            p->setDefault(def);
+            p->setRange(mn, mx);
+            p->setDisplayRange(mn, mx);
+            p->setParent(*grp);
+            return p;
+        };
+        OFX::GroupParamDescriptor* gT = defGroup(d, "grpTemporal", "Temporal");
+        page->addChild(*gT);
+        page->addChild(*defBool(d, gT, "strobe", "Strobe Sources", false,
+                                "MX50-style strobe: both sources freeze every N frames. "
+                                "Temporal FX use frames already rendered: play the transition once to fill the cache."));
+        page->addChild(*defInt(gT, "strobeN", "Strobe Interval", 4, 1, 30, "Frames per strobe step"));
+        page->addChild(*defChoice(d, gT, "tfx", "Temporal FX", kTfxLabels, TFX_COUNT, TFX_NONE));
+        page->addChild(*defInt(gT, "trailLen", "Echoes", 6, 1, 16, "Number of after-images (Echo Multi: unused)"));
+        page->addChild(*defInt(gT, "trailStep", "Echo Step", 1, 1, 12, "Frames between echoes / between Echo Multi tiles"));
+        page->addChild(*defDouble(d, gT, "trailDecay", "Decay", 0.7, 0, 1, "Weight of echo k = decay^k"));
+        page->addChild(*defChoice(d, gT, "trailBlend", "Echo Blend", kBlendLabels, 3, TB_LIGHTEN));
+        page->addChild(*defBool(d, gT, "cleanEnds", "Clean Ends", true,
+                                "Fade echoes out over the last 20% and release the strobe on the first/last frame"));
+        page->addChild(*defDouble(d, gT, "fbZoom", "Feedback Zoom", 1.05, 0.5, 2.0, "Per echo. >1 grows outwards, <1 tunnels in"));
+        page->addChild(*defDouble(d, gT, "fbRotate", "Feedback Rotate", 3.0, -45, 45, "Degrees per echo"));
+        page->addChild(*defDouble(d, gT, "fbOffX", "Feedback Offset X", 0.0, -0.2, 0.2, "Per echo, frame heights"));
+        page->addChild(*defDouble(d, gT, "fbOffY", "Feedback Offset Y", 0.0, -0.2, 0.2, "Per echo, frame heights (+ = up)"));
+        page->addChild(*defDouble(d, gT, "fbHue", "Feedback Hue Shift", 0.0, -0.5, 0.5, "Hue turns per echo (psychedelic rainbow)"));
+        {
+            OFX::PushButtonParamDescriptor* b = d.definePushButtonParam("clearCache");
+            b->setLabels("Clear Frame Cache", "Clear Frame Cache", "Clear Frame Cache");
+            b->setHint("Forget cached frames (e.g. after editing the clips under the transition)");
+            b->setParent(*gT);
+            page->addChild(*b);
+        }
     }
 
     OFX::ImageEffect* createInstance(OfxImageEffectHandle h, OFX::ContextEnum) override { return new AnalogSEGPlugin(h); }
