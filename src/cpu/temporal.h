@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "seg_params.h"
+#include "temporal_backend.h"
 
 enum SourceTime { ST_NORMAL = 0, ST_STROBE, ST_STUTTER, ST_REWIND, ST_COUNT };
 
@@ -46,7 +47,8 @@ struct TemporalSettings {
     bool active() const { return srcTime != ST_NORMAL || fx != TFX_NONE; }
 };
 
-// One frame of the current render: interleaved RGBA float, `stride` floats per row.
+// One frame of the current render: interleaved RGBA float, `stride` floats per row,
+// in the backend's memory space (host for CPU, device for CUDA).
 struct FrameView {
     const float* A;
     const float* B;
@@ -58,13 +60,20 @@ class TemporalEngine
 public:
     using ParamsAt = std::function<SegParams(int t)>;  // full SegParams (incl. progress) at frame t
 
-    explicit TemporalEngine(size_t budgetBytes = size_t(4) << 30) : budget_(budgetBytes) {}
+    explicit TemporalEngine(size_t budgetBytes = size_t(4) << 30);
+    ~TemporalEngine();
+
+    // Switch pixel backend (drops the cache when the kind changes). Default: CPU.
+    void useBackend(std::unique_ptr<TemporalBackend> b);
+    TemporalBackend::Kind backendKind() const { return backend_->kind(); }
 
     // Render frame t (transition frames are tFirst..tLast) into out (same size and
-    // memory orientation as the sources). `cust` is the custom map (may be null).
-    // Thread-safe (serialised per engine).
-    void render(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
-                const FrameView& cur, int W, int H, int flipY, const float* cust, float* out, int outStride);
+    // memory orientation as the sources). `cust` is the custom map in the backend's
+    // memory space (may be null). `stream` is passed to the backend (CUDA stream).
+    // Thread-safe (serialised per engine). Returns false if the backend failed (e.g. out of memory).
+    bool render(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
+                const FrameView& cur, int W, int H, int flipY, const float* cust, float* out, int outStride,
+                void* stream = nullptr);
 
     void clear();
     size_t bytes() const { return bytes_; }
@@ -77,24 +86,28 @@ public:
     Stats lastStats() const { return stats_; }
 
 private:
-    using Buf = std::vector<float>;
-    struct Inputs { std::shared_ptr<Buf> A, B; uint64_t gen; };
-    struct Base { uint64_t hash; std::shared_ptr<Buf> img; };
+    using Buf = TemporalBackend::Img;
+    struct Inputs { Buf A, B; uint64_t gen; };
+    struct Base { uint64_t hash; Buf img; };
 
     // Cached source frame used for time tq; -1 if not cached (or, with fallback, the nearest cached).
     int sourceKey(int tq, const TemporalSettings& ts, int tFirst, int tLast, bool fallback) const;
     // Base (non-temporal) output for frame tq, cached by params hash. Null if its sources are unknown.
-    std::shared_ptr<Buf> base(int tq, const TemporalSettings& ts, const ParamsAt& paramsAt, int tFirst, int tLast,
+    Buf base(int tq, const TemporalSettings& ts, const ParamsAt& paramsAt, int tFirst, int tLast,
                               const float* cust, bool current);
-    void storeInputs(int t, const FrameView& cur);
+    bool storeInputs(int t, const FrameView& cur);
+    void clearLocked();
     void evict(int tNow);
+    bool evictOne(int tNow);
+    Buf allocImg();   // evicts (farthest from tNow_) until the backend can allocate
     void renderEchoMulti(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
                          const float* cust, float* out, int outStride);
 
+    std::unique_ptr<TemporalBackend> backend_;   // declared first: outlives the cached images
     std::mutex mutex_;
     size_t budget_;
     size_t bytes_ = 0;
-    int W_ = 0, H_ = 0, flipY_ = 1;
+    int W_ = 0, H_ = 0, flipY_ = 1, tNow_ = 0;
     std::map<int, Inputs> inputs_;
     std::map<int, Base> bases_;
     uint64_t gen_ = 0;

@@ -16,6 +16,7 @@
 #include "temporal.h"
 #ifdef SEG_WITH_CUDA
 #include "render_cuda.h"
+#include "temporal_cuda.h"
 #endif
 
 #define kPluginName "AnalogSEG"
@@ -137,9 +138,6 @@ private:
     OFX::ChoiceParam *srcTime_, *tfx_, *tBlend_;
     OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_, *keyThresh_, *keySoft_, *chromaShift_;
     TemporalEngine engine_;
-    // GPU temporal path: host staging for the CPU temporal engine.
-    std::mutex stageMutex_;
-    std::vector<float> stageA_, stageB_, stageOut_;
 };
 
 TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
@@ -265,25 +263,25 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     if (ts.active()) {
         const OfxRangeD fr = dst_->getFrameRange();
         const int tFirst = (int)std::lround(fr.min), tLast = (int)std::lround(fr.max);
-        auto run = [&](const FrameView& fv, float* o, int oStride) {
-            engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); }, fv, W, H,
-                           1, nullptr, o, oStride);
-        };
-        if (gpu) {
+        // The engine's frame cache lives where the images are: VRAM under CUDA, RAM otherwise.
+        const TemporalBackend::Kind want = gpu ? TemporalBackend::CUDA : TemporalBackend::CPU;
+        if (engine_.backendKind() != want) {
 #ifdef SEG_WITH_CUDA
-            // The temporal engine and its frame cache live on the host: stage through it.
-            std::lock_guard<std::mutex> lk(stageMutex_);
-            const size_t n = (size_t)W * H * 4;
-            stageA_.resize(n); stageB_.resize(n); stageOut_.resize(n);
-            if (!segCudaDownload(stageA_.data(), W * 4, pa, strideA, W * 4, H, stream) ||
-                !segCudaDownload(stageB_.data(), W * 4, pb, strideB, W * 4, H, stream))
-                gpuFail("download");
-            run(FrameView{stageA_.data(), stageB_.data(), W * 4, W * 4}, stageOut_.data(), W * 4);
-            if (!segCudaUpload(out, outStride, stageOut_.data(), W * 4, W * 4, H, stream)) gpuFail("upload");
+            engine_.useBackend(gpu ? makeCudaTemporalBackend() : makeCpuTemporalBackend());
 #endif
-        } else {
-            run(FrameView{pa, pb, strideA, strideB}, out, outStride);
+            dbg("temporal backend -> %s", gpu ? "CUDA" : "CPU");
         }
+#ifdef SEG_WITH_CUDA
+        void* tstream = gpu ? stream : nullptr;
+#else
+        void* tstream = nullptr;
+#endif
+        if (!engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); },
+                            FrameView{pa, pb, strideA, strideB}, W, H, 1, nullptr, out, outStride, tstream))
+            gpuFail("temporal render (out of memory?)");
+#ifdef SEG_WITH_CUDA
+        if (gpu && !segCudaCheck()) gpuFail("temporal kernels");
+#endif
         const TemporalEngine::Stats st = engine_.lastStats();
         dbg("t=%.1f range=[%d,%d] seq=%d gpu=%d fx=%d srcTime=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
             t, tFirst, tLast, (int)args.sequentialRenderStatus, (int)gpu, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
