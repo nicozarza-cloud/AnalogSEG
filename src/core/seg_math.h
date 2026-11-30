@@ -341,6 +341,21 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
     const float fxCycles = P.fxCycles;
     const int mode = P.mode;
 
+    // ---------------------------------------------- analog raster (SD Raster / Field Offset)
+    // Xe/Ye: position quantised to the SD raster (720 x 576/480 cells). Every mode
+    // takes its edge/region decisions at (Xe, Ye) and samples the pictures at the
+    // exact (X, Y), so window and tile edges stair-step like a real SD DVE while the
+    // pictures keep full resolution. The second field lags by Field Offset in every mode.
+    float Xe = X;
+    float Ye = Y;
+    if (P.sdRaster) {
+        float lines = (P.sdStd == SD_PAL) ? 576.0f : 480.0f;
+        float row = seg_floor(Y * lines);
+        Xe = (seg_floor(X / fa * 720.0f) + 0.5f) / 720.0f * fa;
+        Ye = (row + 0.5f) / lines;
+        if (fractf_(row * 0.5f) > 0.25f) p = seg_sat(p - P.fieldOff);
+    }
+
     // ============================================== classic mixes
     if (mode == M_MIX) return lerp4(A, B, p);
 
@@ -411,17 +426,19 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
     if (mode == M_MULTI) {                        // MX50 "Multi" 1/4, 1/9, 1/16...
         float maxN = seg_clamp(seg_floor(fxCycles + 0.5f), 2.0f, 8.0f);
         float n = 1.0f + seg_floor(tri(p) * (maxN - 1.0f) + 0.5f);
-        float u = X / fa * n;
-        float v = Y * n;
-        float ti = seg_floor(u);
-        float tj = seg_floor(v);
-        float lu = u - ti;
-        float lv = v - tj;
+        float ue = Xe / fa * n;
+        float ve = Ye * n;
+        float ti = seg_floor(ue);                 // tile index from the raster position
+        float tj = seg_floor(ve);
+        float lu = X / fa * n - ti;               // in-tile position from the exact one
+        float lv = Y * n - tj;
         float ts = 0.3f + 0.4f * hash2(ti, tj);
         if (borderW > 0.0f && n > 1.0f) {
             float lw = borderW * 0.25f * H;
-            float du = seg_fmin(lu, 1.0f - lu) * W / n;
-            float dv = seg_fmin(lv, 1.0f - lv) * H / n;
+            float lue = ue - ti;
+            float lve = ve - tj;
+            float du = seg_fmin(lue, 1.0f - lue) * W / n;
+            float dv = seg_fmin(lve, 1.0f - lve) * H / n;
             if (seg_fmin(du, dv) < lw) return Bd;
         }
         float sx = lu * W - 0.5f;
@@ -441,10 +458,14 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
         float sa = seg_sin(-ang);
         float ax = 0.5f * fa + (dx * ca - dy * sa) / s;
         float ay = 0.5f + (dx * sa + dy * ca) / s;
-        if (ax >= 0.0f && ax <= fa && ay >= 0.0f && ay <= 1.0f)
+        float ex = Xe - ccx;                      // window edge test on the raster
+        float ey = Ye - ccy;
+        float bx = 0.5f * fa + (ex * ca - ey * sa) / s;
+        float by = 0.5f + (ex * sa + ey * ca) / s;
+        if (bx >= 0.0f && bx <= fa && by >= 0.0f && by <= 1.0f)
             return TAPA(ax * H - 0.5f, ay * H - 0.5f);
         float m = borderW * 0.5f;
-        if (ax >= -m && ax <= fa + m && ay >= -m && ay <= 1.0f + m) return Bd;
+        if (bx >= -m && bx <= fa + m && by >= -m && by <= 1.0f + m) return Bd;
         return B;
     }
 
@@ -455,12 +476,17 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
         float y = Y - 0.5f;
         float cph = seg_cos(phi);
         float sph = seg_sin(phi);
+        float xe = Xe - 0.5f * fa;                // card outline tested on the raster
+        float dene = cph - xe * sph / Dc;
+        if (seg_fabs(dene) < 1e-5f) return Mt;
+        float Xce = xe / dene;
+        float te = 1.0f + Xce * sph / Dc;
+        if (te <= 0.0f || seg_fabs(Xce) > 0.5f * fa || seg_fabs((Ye - 0.5f) * te) > 0.5f) return Mt;
         float den = cph - x * sph / Dc;
-        if (seg_fabs(den) < 1e-5f) return Mt;
+        if (seg_fabs(den) < 1e-5f) den = dene;
         float Xc = x / den;
         float t = 1.0f + Xc * sph / Dc;
         float Yc = y * t;
-        if (t <= 0.0f || seg_fabs(Xc) > 0.5f * fa || seg_fabs(Yc) > 0.5f) return Mt;
         float sh = 0.55f + 0.45f * seg_fabs(cph);
         if (p < 0.5f) return shade4(TAPA((Xc + 0.5f * fa) * H - 0.5f, (Yc + 0.5f) * H - 0.5f), sh);
         return shade4(TAPB((-Xc + 0.5f * fa) * H - 0.5f, (Yc + 0.5f) * H - 0.5f), sh);
@@ -478,7 +504,7 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
         float smax = seg_fmax(seg_fmax(c0, c1), seg_fmax(c2, c3));
         float R = 0.03f + 0.25f * fxAmount;
         float L = smin + p * (smax + R - smin);
-        float s = X * dxr + Y * dyr;
+        float s = Xe * dxr + Ye * dyr;           // fold/curl lines on the raster; pages sampled exactly
         float d = s - L;
         if (d < -R) {
             float shadow = smooth01(-R - 0.12f, -R, d);
@@ -528,15 +554,8 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
     // ============================================== pattern wipe
     const int pat = seg_effective_pattern(P);
 
-    float u = X / fa;
-    float v = Y;
-    if (P.sdRaster) {
-        float lines = (P.sdStd == SD_PAL) ? 576.0f : 480.0f;
-        float row = seg_floor(v * lines);
-        u = (seg_floor(u * 720.0f) + 0.5f) / 720.0f;
-        v = (row + 0.5f) / lines;
-        if (fractf_(row * 0.5f) > 0.25f) p = seg_sat(p - P.fieldOff);
-    }
+    float u = Xe / fa;                            // raster-quantised when SD Raster is on
+    float v = Ye;
     const float Xq = u * fa;
     const float Yq = v;
 
