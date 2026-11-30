@@ -37,3 +37,30 @@ endfunction()
 add_library(AnalogSEGSpike MODULE src/ofx/spike.cpp)
 target_link_libraries(AnalogSEGSpike PRIVATE pthread)
 add_ofx_bundle(AnalogSEGSpike AnalogSEGSpike)
+
+# ---------------------------------------------------------------- core
+add_library(segcore STATIC src/cpu/render_cpu.cpp)
+target_include_directories(segcore PUBLIC src/core src/cpu)
+target_link_libraries(segcore PUBLIC pthread)
+
+# ---------------------------------------------------------------- tests
+enable_testing()
+find_program(PROJECT_PYTHON NAMES python3 HINTS ${CMAKE_SOURCE_DIR}/.venv/bin NO_DEFAULT_PATH)
+if(NOT PROJECT_PYTHON)
+  find_program(PROJECT_PYTHON python3)
+endif()
+set(GOLDEN_DIR ${CMAKE_BINARY_DIR}/golden)
+add_custom_target(golden
+  COMMAND ${PROJECT_PYTHON} ${CMAKE_SOURCE_DIR}/tests/make_golden.py ${GOLDEN_DIR}
+  COMMENT "Rendering DCTL golden frames")
+add_executable(test_core tests/test_core.cpp)
+target_include_directories(test_core PRIVATE tests)
+target_link_libraries(test_core PRIVATE segcore)
+add_test(NAME core_vs_golden COMMAND test_core ${GOLDEN_DIR} ${CMAKE_SOURCE_DIR}/tests/cases.txt)
+
+# ---------------------------------------------------------------- plugin
+add_library(AnalogSEG MODULE src/ofx/plugin.cpp)
+target_link_libraries(AnalogSEG PRIVATE segcore)
+add_ofx_bundle(AnalogSEG AnalogSEG)
+add_executable(bench_cpu tests/bench_cpu.cpp)
+target_link_libraries(bench_cpu PRIVATE segcore)

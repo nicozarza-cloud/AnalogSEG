@@ -1,0 +1,48 @@
+# name|harness(t=plain, tl=logo, tg=gradient)|params   — rendered at every progress in make_golden.py
+mix|t|mode=1
+mix_scurve|t|mode=1 curve=1
+add|t|mode=2
+nam|t|mode=3
+dip|t|mode=4 dipCol=0.9,0.1,0.2
+h|t|mode=0 pattern=0
+h_soft_border|t|mode=0 pattern=0 soft=0.05 borderW=0.03 borderCol=0.2,0.9,0.3
+v|t|mode=0 pattern=1 reverse=1
+barn_h|t|mode=0 pattern=2 borderW=0.02
+barn_v|t|mode=0 pattern=3 soft=0.1
+diag|t|mode=0 pattern=4 rotation=30
+corner|t|mode=0 pattern=5 posX=0.2 posY=0.8
+box|t|mode=0 pattern=6 aspect=1.78 borderW=0.02
+diamond|t|mode=0 pattern=7 posX=0.3 posY=0.4 rotation=15
+circle|t|mode=0 pattern=8 soft=0.02 borderW=0.02
+cross|t|mode=0 pattern=9 rotation=45
+clock|t|mode=0 pattern=10 soft=0.01
+blinds_h|t|mode=0 pattern=11 repeats=6
+blinds_v|t|mode=0 pattern=12 repeats=10 borderW=0.01
+matrix|t|mode=0 pattern=13 repeats=8 rotation=10
+star|t|mode=0 pattern=14 borderW=0.02
+star_mod|t|mode=0 pattern=14 modAmp=0.05 modFreq=10 modDrift=1.5
+heart|t|mode=0 pattern=15 borderW=0.02 soft=0.01
+circle_mod|t|mode=0 pattern=8 modAmp=0.08 modFreq=12
+h_mod|t|mode=0 pattern=0 modAmp=0.04 modFreq=8 modDrift=-2
+logo_nodata|t|mode=0 pattern=16 borderW=0.02
+grad_nodata|t|mode=0 pattern=18
+circle_sd_field|t|mode=0 pattern=8 sdRaster=1 fieldOff=0.03 borderW=0.02
+box_sd_ntsc|t|mode=0 pattern=6 sdRaster=1 sdStd=1 fieldOff=0.02
+logo_grow|tl|mode=0 pattern=16 borderW=0.015 logoScale=0.35
+logo_grow_rev|tl|mode=0 pattern=16 borderW=0.01 logoScale=0.35 reverse=1
+logo_zoom|tl|mode=0 pattern=17 borderW=0.01 logoScale=0.35
+gradient|tg|mode=0 pattern=18 soft=0.05
+gradient_rev_mod|tg|mode=0 pattern=18 reverse=1 modAmp=0.03
+mosaic|t|mode=5
+paint|t|mode=6
+nega|t|mode=7
+psycho|t|mode=8
+kaleido|t|mode=9 fxCycles=6
+multi|t|mode=10 borderW=0.02
+spin|t|mode=11 fxCycles=1 borderW=0.02
+spin_offcentre|t|mode=11 fxCycles=2 posX=0.3 posY=0.7
+flip|t|mode=12
+flip_flat|t|mode=12 fxAmount=0.1
+page|t|mode=13 rotation=20
+page_rot|t|mode=13 rotation=-120 fxAmount=0.8
+ripple|t|mode=14 fxCycles=4
