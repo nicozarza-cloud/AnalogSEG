@@ -8,11 +8,15 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "ofxsImageEffect.h"
 #include "render_cpu.h"
 #include "seg_params.h"
 #include "temporal.h"
+#ifdef SEG_WITH_CUDA
+#include "render_cuda.h"
+#endif
 
 #define kPluginName "AnalogSEG"
 #define kPluginGrouping "AnalogSEG"
@@ -133,6 +137,9 @@ private:
     OFX::ChoiceParam *srcTime_, *tfx_, *tBlend_;
     OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_, *keyThresh_, *keySoft_, *chromaShift_;
     TemporalEngine engine_;
+    // GPU temporal path: host staging for the CPU temporal engine.
+    std::mutex stageMutex_;
+    std::vector<float> stageA_, stageB_, stageOut_;
 };
 
 TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
@@ -223,23 +230,63 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     float* out = static_cast<float*>(dst->getPixelData());
     const int outStride = dst->getRowBytes() / (int)sizeof(float);
     const OfxRectI rw = args.renderWindow;
+#ifdef SEG_WITH_CUDA
+    const bool gpu = args.isEnabledCudaRender;
+    void* stream = args.pCudaStream;
+#else
+    const bool gpu = false;
+#endif
+    auto gpuFail = [&](const char* what) {
+#ifdef SEG_WITH_CUDA
+        dbg("CUDA %s failed: %s", what, segCudaLastError());
+#endif
+        OFX::throwSuiteStatusException(kOfxStatFailed);
+    };
+
     if (!ia) {
+#ifdef SEG_WITH_CUDA
+        if (gpu) {
+            if (!segCudaClear(out + (long)(rw.y1 - db.y1) * outStride + (rw.x1 - db.x1) * 4, outStride,
+                              4 * (rw.x2 - rw.x1), rw.y2 - rw.y1, stream))
+                gpuFail("clear");
+            return;
+        }
+#endif
         for (int y = rw.y1; y < rw.y2; ++y)
             std::memset(out + (long)(y - db.y1) * outStride + (rw.x1 - db.x1) * 4, 0, sizeof(float) * 4 * (rw.x2 - rw.x1));
         return;
     }
+    const float* pa = static_cast<const float*>(ia->getPixelData());
+    const float* pb = static_cast<const float*>(ib->getPixelData());
+    const int strideA = ia->getRowBytes() / (int)sizeof(float);
+    const int strideB = ib->getRowBytes() / (int)sizeof(float);
 
     const TemporalSettings ts = gatherTemporal(t);
     if (ts.active()) {
         const OfxRangeD fr = dst_->getFrameRange();
         const int tFirst = (int)std::lround(fr.min), tLast = (int)std::lround(fr.max);
-        FrameView fv{static_cast<const float*>(ia->getPixelData()), static_cast<const float*>(ib->getPixelData()),
-                     ia->getRowBytes() / (int)sizeof(float), ib->getRowBytes() / (int)sizeof(float)};
-        engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); }, fv, W, H, 1,
-                       nullptr, out, outStride);
+        auto run = [&](const FrameView& fv, float* o, int oStride) {
+            engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); }, fv, W, H,
+                           1, nullptr, o, oStride);
+        };
+        if (gpu) {
+#ifdef SEG_WITH_CUDA
+            // The temporal engine and its frame cache live on the host: stage through it.
+            std::lock_guard<std::mutex> lk(stageMutex_);
+            const size_t n = (size_t)W * H * 4;
+            stageA_.resize(n); stageB_.resize(n); stageOut_.resize(n);
+            if (!segCudaDownload(stageA_.data(), W * 4, pa, strideA, W * 4, H, stream) ||
+                !segCudaDownload(stageB_.data(), W * 4, pb, strideB, W * 4, H, stream))
+                gpuFail("download");
+            run(FrameView{stageA_.data(), stageB_.data(), W * 4, W * 4}, stageOut_.data(), W * 4);
+            if (!segCudaUpload(out, outStride, stageOut_.data(), W * 4, W * 4, H, stream)) gpuFail("upload");
+#endif
+        } else {
+            run(FrameView{pa, pb, strideA, strideB}, out, outStride);
+        }
         const TemporalEngine::Stats st = engine_.lastStats();
-        dbg("t=%.1f range=[%d,%d] seq=%d fx=%d srcTime=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
-            t, tFirst, tLast, (int)args.sequentialRenderStatus, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
+        dbg("t=%.1f range=[%d,%d] seq=%d gpu=%d fx=%d srcTime=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
+            t, tFirst, tLast, (int)args.sequentialRenderStatus, (int)gpu, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
             st.echoesMissing, st.baseRenders, engine_.bytes() >> 20);
         return;
     }
@@ -247,12 +294,21 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     SegParams P = gatherParams(t);
     P.width = W;
     P.height = H;
-    P.strideA = ia->getRowBytes() / (int)sizeof(float);
-    P.strideB = ib->getRowBytes() / (int)sizeof(float);
+    P.strideA = strideA;
+    P.strideB = strideB;
     P.flipY = 1;  // OFX: memory row 0 is the bottom of the frame
 
-    segRenderCPU(P, static_cast<const float*>(ia->getPixelData()), static_cast<const float*>(ib->getPixelData()), nullptr,
-                 out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1, rw.y2 - db.y1);
+    if (gpu) {
+#ifdef SEG_WITH_CUDA
+        if (!segRenderCUDA(P, pa, pb, nullptr, nullptr, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1,
+                           rw.y2 - db.y1, stream))
+            gpuFail("render");
+        static bool once = false;
+        if (!once) { once = true; dbg("CUDA render path active (stream=%p, %dx%d)", stream, W, H); }
+#endif
+        return;
+    }
+    segRenderCPU(P, pa, pb, nullptr, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1, rw.y2 - db.y1);
 }
 
 // ------------------------------------------------------------------ descriptor helpers
@@ -326,6 +382,10 @@ public:
         d.setTemporalClipAccess(false);
         d.setRenderTwiceAlways(false);
         d.setSupportsMultipleClipPARs(false);
+#ifdef SEG_WITH_CUDA
+        d.setSupportsCudaRender(true);
+        d.setSupportsCudaStream(true);
+#endif
     }
 
     void describeInContext(OFX::ImageEffectDescriptor& d, OFX::ContextEnum) override
