@@ -72,11 +72,11 @@ int main()
         for (int t = 0; t < N; ++t) {
             makeFrame(t, A, B);
             auto pa = [&](int tq) { return paramsAt(tq, c.mode); };
-            cpu.render(t, 0, N - 1, ts, pa, FrameView{A.data(), B.data(), W * 4, W * 4}, W, H, 1, nullptr, oc.data(), W * 4);
+            cpu.render(t, 0, N - 1, ts, pa, FrameView{A.data(), B.data(), W * 4, W * 4}, W, H, 1, SegCust{}, oc.data(), W * 4);
             cudaStream_t s = t < N / 2 ? s1 : s2;   // the host may change streams between renders
             cudaMemcpyAsync(dA, A.data(), bytes, cudaMemcpyHostToDevice, s);
             cudaMemcpyAsync(dB, B.data(), bytes, cudaMemcpyHostToDevice, s);
-            if (!gpu.render(t, 0, N - 1, ts, pa, FrameView{dA, dB, W * 4, W * 4}, W, H, 1, nullptr, dO, W * 4, s)) {
+            if (!gpu.render(t, 0, N - 1, ts, pa, FrameView{dA, dB, W * 4, W * 4}, W, H, 1, SegCust{}, dO, W * 4, s)) {
                 std::printf("  %s t=%d: render failed\n", c.name, t); ++fails; break;
             }
             cudaMemcpyAsync(og.data(), dO, bytes, cudaMemcpyDeviceToHost, s);

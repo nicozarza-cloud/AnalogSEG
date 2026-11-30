@@ -84,7 +84,7 @@ static std::vector<std::vector<float>> play(TemporalEngine& eng, const TemporalS
         makeFrame(t, A, B);
         std::vector<float> O(W * H * 4);
         FrameView fv{A.data(), B.data(), W * 4, W * 4};
-        eng.render(t, 0, N - 1, ts, [mode](int tq) { return paramsAt(tq, mode); }, fv, W, H, 1, nullptr, O.data(), W * 4);
+        eng.render(t, 0, N - 1, ts, [mode](int tq) { return paramsAt(tq, mode); }, fv, W, H, 1, SegCust{}, O.data(), W * 4);
         outs.push_back(O);
         if (stats) stats->push_back(eng.lastStats());
     }
@@ -144,7 +144,7 @@ int main(int argc, char** argv)
         makeFrame(12, A, B);
         FrameView fv{A.data(), B.data(), W * 4, W * 4};
         eng.render(12, 0, N - 1, ts2, [](int tq) { SegParams P = paramsAt(tq, M_SPIN); P.fxCycles = 2; return P; }, fv, W, H, 1,
-                   nullptr, O.data(), W * 4);
+                   SegCust{}, O.data(), W * 4);
         auto s = eng.lastStats();
         CHECK(s.echoesUsed == 6 && s.baseRenders == 7, "parked param change: used=%d renders=%d", s.echoesUsed, s.baseRenders);
     }

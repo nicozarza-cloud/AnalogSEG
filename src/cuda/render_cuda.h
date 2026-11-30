@@ -19,3 +19,17 @@ bool segCudaDownload(float* hDst, int hStride, const float* dSrc, int dStride, i
 bool segCudaUpload(float* dDst, int dStride, const float* hSrc, int hStride, int rowFloats, int rows, void* stream);
 // Zero a 2D device region asynchronously.
 bool segCudaClear(float* dDst, int dStride, int rowFloats, int rows, void* stream);
+
+// Device copy of a custom map (logo SDF / gradient), re-uploaded when `id` changes.
+class SegCudaMap
+{
+public:
+    ~SegCudaMap();
+    // Returns the device pointer (null on failure). Synchronous upload on `stream`.
+    const float* ensure(const float* host, size_t n, unsigned long long id, void* stream);
+
+private:
+    float* d_ = nullptr;
+    size_t n_ = 0;
+    unsigned long long id_ = 0;
+};

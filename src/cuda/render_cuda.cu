@@ -72,3 +72,29 @@ bool segCudaClear(float* dDst, int dStride, int rowFloats, int rows, void* strea
                                  static_cast<cudaStream_t>(stream));
     return gLastErr == cudaSuccess;
 }
+
+SegCudaMap::~SegCudaMap()
+{
+    if (d_) cudaFree(d_);
+}
+
+const float* SegCudaMap::ensure(const float* host, size_t n, unsigned long long id, void* stream)
+{
+    if (d_ && id == id_) return d_;
+    cudaStream_t s = static_cast<cudaStream_t>(stream);
+    if (d_ && n > n_) {
+        cudaStreamSynchronize(s);   // the old map may still be read by queued kernels
+        cudaFree(d_);
+        d_ = nullptr;
+    }
+    if (!d_) {
+        gLastErr = cudaMalloc(&d_, n * sizeof(float));
+        if (gLastErr != cudaSuccess) { d_ = nullptr; return nullptr; }
+        n_ = n;
+    }
+    gLastErr = cudaMemcpyAsync(d_, host, n * sizeof(float), cudaMemcpyHostToDevice, s);
+    if (gLastErr == cudaSuccess) gLastErr = cudaStreamSynchronize(s);
+    if (gLastErr != cudaSuccess) return nullptr;
+    id_ = id;
+    return d_;
+}

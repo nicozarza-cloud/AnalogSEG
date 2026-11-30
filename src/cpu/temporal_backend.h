@@ -7,11 +7,20 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 #include "seg_params.h"
 
 struct SegEchoes;
+
+// Custom map (logo SDF / gradient) in both memory spaces: `host` is needed by
+// seg_prepare on every backend, `dev` by the CUDA kernels. `id` changes with the map.
+struct SegCust {
+    const float* host = nullptr;
+    const float* dev = nullptr;
+    uint64_t id = 0;
+};
 
 class TemporalBackend
 {
@@ -33,11 +42,11 @@ public:
     virtual void copyOut(float* out, int outStride, const float* src, int W, int H) = 0;
 
     // seg_pixel over the memory-row window [x0,x1) x [y0,y1). P has width/height/strides/flipY set.
-    virtual void renderBase(const SegParams& P, const float* A, const float* B, const float* cust, float* out,
+    virtual void renderBase(const SegParams& P, const float* A, const float* B, const SegCust& cust, float* out,
                             int outStride, int x0, int y0, int x1, int y1) = 0;
 
     // Combine stages (see temporal_math.h); outputs are full frames into out/outStride.
-    virtual void timeDisplace(const SegParams& Pm, const float* cust, const SegEchoes& lv, float levels, int W, int H,
+    virtual void timeDisplace(const SegParams& Pm, const SegCust& cust, const SegEchoes& lv, float levels, int W, int H,
                               int flipY, float* out, int outStride) = 0;
     virtual void chromaDelay(const float* cur, const float* dl, int W, int H, int flipY, float shiftPx, float env,
                              float* out, int outStride) = 0;

@@ -107,23 +107,26 @@ public:
                           (size_t)W * 4 * sizeof(float), H, cudaMemcpyDeviceToDevice, stream_);
     }
 
-    // `cust` support (Phase 4) will need the host copy too, for seg_prepare.
-    void renderBase(const SegParams& P, const float* A, const float* B, const float* /*cust*/, float* out,
+    void renderBase(const SegParams& P, const float* A, const float* B, const SegCust& cust, float* out,
                     int outStride, int x0, int y0, int x1, int y1) override
     {
-        segRenderCUDA(P, A, B, nullptr, nullptr, out, outStride, x0, y0, x1, y1, stream_);
+        segRenderCUDA(P, A, B, cust.host, cust.dev, out, outStride, x0, y0, x1, y1, stream_);
     }
 
-    void timeDisplace(const SegParams& Pm0, const float* /*cust*/, const SegEchoes& lv, float levels, int W, int H,
+    void timeDisplace(const SegParams& Pm0, const SegCust& cust, const SegEchoes& lv, float levels, int W, int H,
                       int flipY, float* out, int outStride) override
     {
         static const float kNoCustHost[1] = {0.0f};
         SegParams Pm = Pm0;
-        Pm.custKind = CUST_NONE;
-        Pm.custW = Pm.custH = 1;
-        seg_prepare(&Pm, kNoCustHost);
-        const float* dc = nullptr;
-        cudaGetSymbolAddress((void**)&dc, kNoCustDev);
+        const float* hc = cust.host;
+        const float* dc = cust.dev;
+        if (!hc || !dc) {
+            Pm.custKind = CUST_NONE;
+            Pm.custW = Pm.custH = 1;
+            hc = kNoCustHost;
+            cudaGetSymbolAddress((void**)&dc, kNoCustDev);
+        }
+        seg_prepare(&Pm, hc);
         kTimeDisplace<<<grid(W, H), block(), 0, stream_>>>(Pm, dc, lv, levels, W, H, flipY, out, outStride);
     }
     void chromaDelay(const float* cur, const float* dl, int W, int H, int flipY, float shiftPx, float env, float* out,

@@ -68,11 +68,10 @@ public:
     TemporalBackend::Kind backendKind() const { return backend_->kind(); }
 
     // Render frame t (transition frames are tFirst..tLast) into out (same size and
-    // memory orientation as the sources). `cust` is the custom map in the backend's
-    // memory space (may be null). `stream` is passed to the backend (CUDA stream).
+    // memory orientation as the sources). `cust` is the custom map (pointers may be null). `stream` is passed to the backend (CUDA stream).
     // Thread-safe (serialised per engine). Returns false if the backend failed (e.g. out of memory).
     bool render(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
-                const FrameView& cur, int W, int H, int flipY, const float* cust, float* out, int outStride,
+                const FrameView& cur, int W, int H, int flipY, const SegCust& cust, float* out, int outStride,
                 void* stream = nullptr);
 
     void clear();
@@ -94,14 +93,14 @@ private:
     int sourceKey(int tq, const TemporalSettings& ts, int tFirst, int tLast, bool fallback) const;
     // Base (non-temporal) output for frame tq, cached by params hash. Null if its sources are unknown.
     Buf base(int tq, const TemporalSettings& ts, const ParamsAt& paramsAt, int tFirst, int tLast,
-                              const float* cust, bool current);
+             const SegCust& cust, bool current);
     bool storeInputs(int t, const FrameView& cur);
     void clearLocked();
     void evict(int tNow);
     bool evictOne(int tNow);
     Buf allocImg();   // evicts (farthest from tNow_) until the backend can allocate
     void renderEchoMulti(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
-                         const float* cust, float* out, int outStride);
+                         const SegCust& cust, float* out, int outStride);
 
     std::unique_ptr<TemporalBackend> backend_;   // declared first: outlives the cached images
     std::mutex mutex_;

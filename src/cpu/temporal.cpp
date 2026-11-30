@@ -107,7 +107,7 @@ int TemporalEngine::sourceKey(int tq, const TemporalSettings& ts, int tFirst, in
 }
 
 TemporalEngine::Buf TemporalEngine::base(int tq, const TemporalSettings& ts, const ParamsAt& paramsAt, int tFirst,
-                                         int tLast, const float* cust, bool current)
+                                         int tLast, const SegCust& cust, bool current)
 {
     const int key = sourceKey(tq, ts, tFirst, tLast, current);
     if (key < 0) return nullptr;
@@ -118,6 +118,7 @@ TemporalEngine::Buf TemporalEngine::base(int tq, const TemporalSettings& ts, con
     uint64_t h = fnv1a(&P, sizeof P);
     h = fnv1a(&key, sizeof key, h);
     h = fnv1a(&gen, sizeof gen, h);
+    h = fnv1a(&cust.id, sizeof cust.id, h);
 
     auto it = bases_.find(tq);
     if (!current && it != bases_.end() && it->second.hash == h) return it->second.img;
@@ -158,7 +159,7 @@ void TemporalEngine::evict(int tNow)
 }
 
 void TemporalEngine::renderEchoMulti(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
-                                     const float* cust, float* out, int outStride)
+                                     const SegCust& cust, float* out, int outStride)
 {
     const int W = W_, H = H_;
     // Multi layout at the current progress; tile k shows the sources of t - k*step.
@@ -197,7 +198,7 @@ void TemporalEngine::renderEchoMulti(int t, int tFirst, int tLast, const Tempora
 }
 
 bool TemporalEngine::render(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
-                            const FrameView& cur, int W, int H, int flipY, const float* cust, float* out, int outStride,
+                            const FrameView& cur, int W, int H, int flipY, const SegCust& cust, float* out, int outStride,
                             void* stream)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -340,17 +341,17 @@ public:
     {
         for (int y = 0; y < H; ++y) std::memcpy(out + (long)y * outStride, src + (size_t)y * W * 4, sizeof(float) * W * 4);
     }
-    void renderBase(const SegParams& P, const float* A, const float* B, const float* cust, float* out, int outStride,
+    void renderBase(const SegParams& P, const float* A, const float* B, const SegCust& cust, float* out, int outStride,
                     int x0, int y0, int x1, int y1) override
     {
-        segRenderCPU(P, A, B, cust, out, outStride, x0, y0, x1, y1);
+        segRenderCPU(P, A, B, cust.host, out, outStride, x0, y0, x1, y1);
     }
-    void timeDisplace(const SegParams& Pm0, const float* cust, const SegEchoes& lv, float levels, int W, int H,
+    void timeDisplace(const SegParams& Pm0, const SegCust& cust, const SegEchoes& lv, float levels, int W, int H,
                       int flipY, float* out, int outStride) override
     {
         SegParams Pm = Pm0;
-        const float* cu = cust ? cust : kNoCust;
-        if (!cust) { Pm.custKind = CUST_NONE; Pm.custW = Pm.custH = 1; }
+        const float* cu = cust.host ? cust.host : kNoCust;
+        if (!cust.host) { Pm.custKind = CUST_NONE; Pm.custW = Pm.custH = 1; }
         seg_prepare(&Pm, cu);
         forEachPixel(W, H, flipY, out, outStride,
                      [&](int x, int ym, int py) { return seg_td_pixel(Pm, cu, lv, levels, W, x, ym, py); });

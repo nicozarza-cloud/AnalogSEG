@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ofxsImageEffect.h"
+#include "custom_map.h"
 #include "render_cpu.h"
 #include "seg_params.h"
 #include "temporal.h"
@@ -113,6 +114,12 @@ public:
         keyThresh_ = fetchDoubleParam("keyThresh");
         keySoft_ = fetchDoubleParam("keySoft");
         chromaShift_ = fetchDoubleParam("chromaShift");
+        logoFile_ = fetchStringParam("logoFile");
+        gradFile_ = fetchStringParam("gradFile");
+        logoThresh_ = fetchDoubleParam("logoThresh");
+        logoInvert_ = fetchBooleanParam("logoInvert");
+        gradInvert_ = fetchBooleanParam("gradInvert");
+        mapRes_ = fetchIntParam("mapRes");
     }
 
     void render(const OFX::RenderArguments& args) override;
@@ -123,7 +130,9 @@ public:
     }
 
 private:
-    SegParams gatherParams(double t);
+    SegParams gatherParams(double t, const CustomMap* map = nullptr);
+    // Custom map the current pattern needs at time t (null: none / failed -> Star / Horizontal fallback).
+    std::shared_ptr<const CustomMap> customMapFor(double t);
     TemporalSettings gatherTemporal(double t);
 
     OFX::Clip *dst_, *from_, *to_;
@@ -137,7 +146,16 @@ private:
     OFX::IntParam *strobeN_, *tLen_, *tStep_;
     OFX::ChoiceParam *srcTime_, *tfx_, *tBlend_;
     OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_, *keyThresh_, *keySoft_, *chromaShift_;
+    OFX::StringParam *logoFile_, *gradFile_;
+    OFX::DoubleParam* logoThresh_;
+    OFX::BooleanParam *logoInvert_, *gradInvert_;
+    OFX::IntParam* mapRes_;
+    std::string lastMapErr_;
     TemporalEngine engine_;
+#ifdef SEG_WITH_CUDA
+    std::mutex devMapMutex_;
+    SegCudaMap devMap_;
+#endif
 };
 
 TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
@@ -162,7 +180,31 @@ TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
     return ts;
 }
 
-SegParams AnalogSEGPlugin::gatherParams(double t)
+std::shared_ptr<const CustomMap> AnalogSEGPlugin::customMapFor(double t)
+{
+    int pat = 0;
+    pattern_->getValueAtTime(t, pat);
+    const bool logo = pat == P_LOGO_GROW || pat == P_LOGO_ZOOM;
+    if (!logo && pat != P_GRAD) return nullptr;
+    CustomMapOptions o;
+    o.kind = logo ? CUST_LOGO : CUST_GRAD;
+    o.size = mapRes_->getValueAtTime(t);
+    o.threshold = (float)logoThresh_->getValueAtTime(t);
+    o.invert = logo ? logoInvert_->getValueAtTime(t) : gradInvert_->getValueAtTime(t);
+    std::string path;
+    (logo ? logoFile_ : gradFile_)->getValueAtTime(t, path);
+    std::string err;
+    auto map = getCustomMap(path, o, &err);
+    const std::string msg = map ? "" : path + ": " + err;
+    if (msg != lastMapErr_) {
+        lastMapErr_ = msg;
+        if (map) dbg("custom map %s: %dx%d range=%.4f", path.c_str(), map->w, map->h, map->range);
+        else dbg("custom map not loaded (%s) -> fallback pattern", msg.c_str());
+    }
+    return map;
+}
+
+SegParams AnalogSEGPlugin::gatherParams(double t, const CustomMap* map)
 {
     SegParams P = segDefaultParams();
     mode_->getValueAtTime(t, P.mode);
@@ -190,6 +232,7 @@ SegParams AnalogSEGPlugin::gatherParams(double t)
     P.fxAmount = (float)fxAmount_->getValueAtTime(t);
     P.fxCycles = (float)fxCycles_->getValueAtTime(t);
     P.fieldOff = (float)fieldOff_->getValueAtTime(t);
+    if (map) map->apply(P);
 
     // Resolve samples progress at frame centres: T = (t + 0.5) / N, never 0 or 1.
     // "Exact endpoints" remaps so the first frame is pure A and the last pure B.
@@ -259,6 +302,21 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     const int strideA = ia->getRowBytes() / (int)sizeof(float);
     const int strideB = ib->getRowBytes() / (int)sizeof(float);
 
+    const std::shared_ptr<const CustomMap> map = customMapFor(t);
+    SegCust cust;
+    if (map) {
+        cust.host = map->data.data();
+        cust.id = map->id;
+#ifdef SEG_WITH_CUDA
+        if (gpu) {
+            std::lock_guard<std::mutex> lk(devMapMutex_);
+            cust.dev = devMap_.ensure(map->data.data(), map->data.size(), map->id, stream);
+            if (!cust.dev) gpuFail("custom map upload");
+        }
+#endif
+    }
+    const CustomMap* mp = map.get();
+
     const TemporalSettings ts = gatherTemporal(t);
     if (ts.active()) {
         const OfxRangeD fr = dst_->getFrameRange();
@@ -276,8 +334,8 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
 #else
         void* tstream = nullptr;
 #endif
-        if (!engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); },
-                            FrameView{pa, pb, strideA, strideB}, W, H, 1, nullptr, out, outStride, tstream))
+        if (!engine_.render((int)std::lround(t), tFirst, tLast, ts, [this, mp](int tq) { return gatherParams(tq, mp); },
+                            FrameView{pa, pb, strideA, strideB}, W, H, 1, cust, out, outStride, tstream))
             gpuFail("temporal render (out of memory?)");
 #ifdef SEG_WITH_CUDA
         if (gpu && !segCudaCheck()) gpuFail("temporal kernels");
@@ -289,7 +347,7 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
         return;
     }
 
-    SegParams P = gatherParams(t);
+    SegParams P = gatherParams(t, mp);
     P.width = W;
     P.height = H;
     P.strideA = strideA;
@@ -298,7 +356,7 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
 
     if (gpu) {
 #ifdef SEG_WITH_CUDA
-        if (!segRenderCUDA(P, pa, pb, nullptr, nullptr, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1,
+        if (!segRenderCUDA(P, pa, pb, cust.host, cust.dev, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1,
                            rw.y2 - db.y1, stream))
             gpuFail("render");
         static bool once = false;
@@ -306,7 +364,7 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
 #endif
         return;
     }
-    segRenderCPU(P, pa, pb, nullptr, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1, rw.y2 - db.y1);
+    segRenderCPU(P, pa, pb, cust.host, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1, rw.y2 - db.y1);
 }
 
 // ------------------------------------------------------------------ descriptor helpers
@@ -433,6 +491,44 @@ public:
             page->addChild(*p);
         }
         page->addChild(*defDouble(d, gPat, "logoScale", "Logo Size", 0.4, 0.05, 2.0));
+
+        OFX::GroupParamDescriptor* gFiles = defGroup(d, "grpFiles", "Custom Files", false);
+        page->addChild(*gFiles);
+        auto defFile = [&](const char* name, const char* label, const char* hint) {
+            OFX::StringParamDescriptor* p = d.defineStringParam(name);
+            p->setLabels(label, label, label);
+            p->setScriptName(name);
+            p->setHint(hint);
+            p->setStringType(OFX::eStringTypeFilePath);
+            p->setFilePathExists(true);
+            p->setDefault("");
+            p->setAnimates(false);
+            p->setParent(*gFiles);
+            page->addChild(*p);
+        };
+        defFile("logoFile", "Logo File",
+                "Image for Logo Grow / Logo Zoom (PNG, JPG, TGA, PSD, HDR, EXR). Mask from alpha, or luma if "
+                "there is no alpha. Without a file the pattern falls back to Star.");
+        page->addChild(*defDouble(d, gFiles, "logoThresh", "Logo Threshold", 0.5, 0.01, 0.99,
+                                  "Alpha (or luma) level that separates logo from background"));
+        page->addChild(*defBool(d, gFiles, "logoInvert", "Logo Invert", false,
+                                "Luma logos: use for a light logo on a dark background"));
+        defFile("gradFile", "Gradient File",
+                "Grey map for Gradient Map: dark areas are revealed first. 16-bit / EXR keep smooth ramps. "
+                "Without a file the pattern falls back to Horizontal.");
+        page->addChild(*defBool(d, gFiles, "gradInvert", "Gradient Invert", false));
+        {
+            OFX::IntParamDescriptor* p = d.defineIntParam("mapRes");
+            p->setLabels("Map Resolution", "Map Resolution", "Map Resolution");
+            p->setScriptName("mapRes");
+            p->setHint("Longest side of the logo SDF / gradient map");
+            p->setDefault(512);
+            p->setRange(64, 2048);
+            p->setDisplayRange(64, 2048);
+            p->setAnimates(false);
+            p->setParent(*gFiles);
+            page->addChild(*p);
+        }
 
         OFX::GroupParamDescriptor* gEdge = defGroup(d, "grpEdge", "Edge");
         page->addChild(*gEdge);

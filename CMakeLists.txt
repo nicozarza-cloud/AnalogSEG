@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(AnalogSEG LANGUAGES CXX)
+project(AnalogSEG LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -39,8 +39,10 @@ target_link_libraries(AnalogSEGSpike PRIVATE pthread)
 add_ofx_bundle(AnalogSEGSpike AnalogSEGSpike)
 
 # ---------------------------------------------------------------- core
-add_library(segcore STATIC src/cpu/render_cpu.cpp src/cpu/temporal.cpp)
+add_library(segcore STATIC src/cpu/render_cpu.cpp src/cpu/temporal.cpp src/cpu/custom_map.cpp external/tinyexr/miniz.c)
 target_include_directories(segcore PUBLIC src/core src/cpu)
+target_include_directories(segcore PRIVATE external/stb external/tinyexr)
+set_source_files_properties(src/cpu/custom_map.cpp external/tinyexr/miniz.c PROPERTIES COMPILE_OPTIONS "-w")
 target_link_libraries(segcore PUBLIC pthread)
 
 # ---------------------------------------------------------------- tests
@@ -67,6 +69,10 @@ target_link_libraries(bench_cpu PRIVATE segcore)
 add_executable(test_temporal tests/test_temporal.cpp)
 target_link_libraries(test_temporal PRIVATE segcore)
 add_test(NAME temporal COMMAND test_temporal)
+add_executable(dump_custom tests/dump_custom.cpp)
+target_link_libraries(dump_custom PRIVATE segcore)
+add_test(NAME custom_map_vs_python COMMAND ${PROJECT_PYTHON} ${CMAKE_SOURCE_DIR}/tests/test_custom_map.py
+         $<TARGET_FILE:dump_custom> ${CMAKE_BINARY_DIR}/custom_map_test)
 
 # ---------------------------------------------------------------- CUDA (Linux)
 # Static runtime, so the bundle needs only the NVIDIA driver. 12.x keeps
