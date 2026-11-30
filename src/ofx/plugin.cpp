@@ -45,7 +45,9 @@ void dbg(const char* fmt, ...)
     std::fclose(f);
 }
 
-const char* const kTfxLabels[TFX_COUNT] = {"None", "Trail / After Image", "Video Feedback", "Echo Multi"};
+const char* const kTfxLabels[TFX_COUNT] = {"None", "Trail / After Image", "Video Feedback", "Echo Multi",
+                                           "Luma Key Trail", "Time Displacement", "Chroma Delay"};
+const char* const kSrcTimeLabels[ST_COUNT] = {"Normal", "Strobe", "Stutter", "Rewind"};
 const char* const kBlendLabels[] = {"Lighten", "Add", "Average"};
 
 const char* const kModeLabels[M_COUNT] = {
@@ -90,8 +92,8 @@ public:
         sdRaster_ = fetchBooleanParam("sdRaster");
         sdStd_ = fetchChoiceParam("sdStd");
         fieldOff_ = fetchDoubleParam("fieldOff");
-        strobe_ = fetchBooleanParam("strobe");
-        strobeN_ = fetchIntParam("strobeN");
+        srcTime_ = fetchChoiceParam("srcTime");
+        strobeN_ = fetchIntParam("srcInterval");
         tfx_ = fetchChoiceParam("tfx");
         tLen_ = fetchIntParam("trailLen");
         tStep_ = fetchIntParam("trailStep");
@@ -103,6 +105,9 @@ public:
         fbOffX_ = fetchDoubleParam("fbOffX");
         fbOffY_ = fetchDoubleParam("fbOffY");
         fbHue_ = fetchDoubleParam("fbHue");
+        keyThresh_ = fetchDoubleParam("keyThresh");
+        keySoft_ = fetchDoubleParam("keySoft");
+        chromaShift_ = fetchDoubleParam("chromaShift");
     }
 
     void render(const OFX::RenderArguments& args) override;
@@ -123,18 +128,18 @@ private:
     OFX::BooleanParam *exactEnds_, *reverse_, *sdRaster_;
     OFX::IntParam* repeats_;
     OFX::RGBParam *borderCol_, *dipCol_;
-    OFX::BooleanParam *strobe_, *cleanEnds_;
+    OFX::BooleanParam* cleanEnds_;
     OFX::IntParam *strobeN_, *tLen_, *tStep_;
-    OFX::ChoiceParam *tfx_, *tBlend_;
-    OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_;
+    OFX::ChoiceParam *srcTime_, *tfx_, *tBlend_;
+    OFX::DoubleParam *tDecay_, *fbZoom_, *fbRot_, *fbOffX_, *fbOffY_, *fbHue_, *keyThresh_, *keySoft_, *chromaShift_;
     TemporalEngine engine_;
 };
 
 TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
 {
     TemporalSettings ts;
-    ts.strobe = strobe_->getValueAtTime(t) ? 1 : 0;
-    ts.strobeN = strobeN_->getValueAtTime(t);
+    srcTime_->getValueAtTime(t, ts.srcTime);
+    ts.interval = strobeN_->getValueAtTime(t);
     tfx_->getValueAtTime(t, ts.fx);
     ts.length = tLen_->getValueAtTime(t);
     ts.step = std::max(1, tStep_->getValueAtTime(t));
@@ -146,6 +151,9 @@ TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
     ts.fbOffX = (float)fbOffX_->getValueAtTime(t);
     ts.fbOffY = (float)fbOffY_->getValueAtTime(t);
     ts.fbHue = (float)fbHue_->getValueAtTime(t);
+    ts.keyThresh = (float)keyThresh_->getValueAtTime(t);
+    ts.keySoft = (float)keySoft_->getValueAtTime(t);
+    ts.chromaShift = (float)chromaShift_->getValueAtTime(t);
     return ts;
 }
 
@@ -230,8 +238,8 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
         engine_.render((int)std::lround(t), tFirst, tLast, ts, [this](int tq) { return gatherParams(tq); }, fv, W, H, 1,
                        nullptr, out, outStride);
         const TemporalEngine::Stats st = engine_.lastStats();
-        dbg("t=%.1f range=[%d,%d] seq=%d fx=%d strobe=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
-            t, tFirst, tLast, (int)args.sequentialRenderStatus, ts.fx, ts.strobe, st.srcKey, st.echoesUsed,
+        dbg("t=%.1f range=[%d,%d] seq=%d fx=%d srcTime=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
+            t, tFirst, tLast, (int)args.sequentialRenderStatus, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
             st.echoesMissing, st.baseRenders, engine_.bytes() >> 20);
         return;
     }
@@ -419,13 +427,15 @@ public:
         };
         OFX::GroupParamDescriptor* gT = defGroup(d, "grpTemporal", "Temporal");
         page->addChild(*gT);
-        page->addChild(*defBool(d, gT, "strobe", "Strobe Sources", false,
-                                "MX50-style strobe: both sources freeze every N frames. "
-                                "Temporal FX use frames already rendered: play the transition once to fill the cache."));
-        page->addChild(*defInt(gT, "strobeN", "Strobe Interval", 4, 1, 30, "Frames per strobe step"));
+        page->addChild(*defChoice(d, gT, "srcTime", "Source Time", kSrcTimeLabels, ST_COUNT, ST_NORMAL));
+        page->addChild(*defInt(gT, "srcInterval", "Source Interval", 4, 1, 30,
+                               "Strobe: frames per held image. Stutter: loop length. "
+                               "Temporal effects use frames already rendered: play the transition once to fill the cache."));
         page->addChild(*defChoice(d, gT, "tfx", "Temporal FX", kTfxLabels, TFX_COUNT, TFX_NONE));
-        page->addChild(*defInt(gT, "trailLen", "Echoes", 6, 1, 16, "Number of after-images (Echo Multi: unused)"));
-        page->addChild(*defInt(gT, "trailStep", "Echo Step", 1, 1, 12, "Frames between echoes / between Echo Multi tiles"));
+        page->addChild(*defInt(gT, "trailLen", "Echoes", 6, 1, 16,
+                               "Number of after-images. Time Displacement: number of delay levels"));
+        page->addChild(*defInt(gT, "trailStep", "Echo Step", 1, 1, 12,
+                               "Frames between echoes / Echo Multi tiles / delay levels. Chroma Delay: delay in frames"));
         page->addChild(*defDouble(d, gT, "trailDecay", "Decay", 0.7, 0, 1, "Weight of echo k = decay^k"));
         page->addChild(*defChoice(d, gT, "trailBlend", "Echo Blend", kBlendLabels, 3, TB_LIGHTEN));
         page->addChild(*defBool(d, gT, "cleanEnds", "Clean Ends", true,
@@ -435,6 +445,10 @@ public:
         page->addChild(*defDouble(d, gT, "fbOffX", "Feedback Offset X", 0.0, -0.2, 0.2, "Per echo, frame heights"));
         page->addChild(*defDouble(d, gT, "fbOffY", "Feedback Offset Y", 0.0, -0.2, 0.2, "Per echo, frame heights (+ = up)"));
         page->addChild(*defDouble(d, gT, "fbHue", "Feedback Hue Shift", 0.0, -0.5, 0.5, "Hue turns per echo (psychedelic rainbow)"));
+        page->addChild(*defDouble(d, gT, "keyThresh", "Key Threshold", 0.6, 0, 1, "Luma Key Trail: echoes brighter than this persist"));
+        page->addChild(*defDouble(d, gT, "keySoft", "Key Softness", 0.1, 0, 0.5));
+        page->addChild(*defDouble(d, gT, "chromaShift", "Chroma Shift", 0.005, -0.05, 0.05,
+                                  "Chroma Delay: horizontal chroma offset (frame heights), VHS-style"));
         {
             OFX::PushButtonParamDescriptor* b = d.definePushButtonParam("clearCache");
             b->setLabels("Clear Frame Cache", "Clear Frame Cache", "Clear Frame Cache");

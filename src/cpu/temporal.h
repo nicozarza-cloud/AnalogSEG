@@ -1,11 +1,16 @@
-// AnalogSEG — temporal FX engine (Strobe, Trail, Video Feedback, Echo Multi).
+// AnalogSEG — temporal FX engine.
 //
 // Resolve does not hand a transition frames at other times (fetchImage(t±k)
 // returns the current frame), so the engine keeps its own per-instance cache of
 // the source frames it has seen, plus the base (non-temporal) output per frame.
 // Results therefore depend on render order: sequential playback / Deliver
 // fills the cache; a cold random-access frame degrades gracefully (fewer echoes,
-// strobe falls back to the current frame).
+// remapped source time falls back to the nearest cached frame).
+//
+// Two independent stages:
+//   Source Time  — remaps the time the SOURCES are taken from (Strobe, Stutter, Rewind).
+//   Temporal FX  — combines base outputs of several frames (Trail, Feedback, Echo Multi,
+//                  Luma Key Trail, Time Displacement, Chroma Delay).
 #pragma once
 
 #include <cstddef>
@@ -18,20 +23,27 @@
 
 #include "seg_params.h"
 
-enum TemporalFx { TFX_NONE = 0, TFX_TRAIL, TFX_FEEDBACK, TFX_ECHO_MULTI, TFX_COUNT };
+enum SourceTime { ST_NORMAL = 0, ST_STROBE, ST_STUTTER, ST_REWIND, ST_COUNT };
+
+enum TemporalFx {
+    TFX_NONE = 0, TFX_TRAIL, TFX_FEEDBACK, TFX_ECHO_MULTI, TFX_LUMA_TRAIL, TFX_TIME_DISPLACE, TFX_CHROMA_DELAY,
+    TFX_COUNT
+};
 
 struct TemporalSettings {
-    int strobe = 0;        // hold sources every strobeN frames
-    int strobeN = 4;
-    int fx = TFX_NONE;     // TemporalFx
-    int length = 6;        // number of echoes
-    int step = 1;          // frames between echoes / Echo Multi tiles
-    float decay = 0.7f;    // echo k weight = decay^k
-    int blend = 0;         // SegTrailBlend
-    int cleanEnds = 1;     // fade echoes out at the end, release strobe on first/last frame
+    int srcTime = ST_NORMAL;  // SourceTime
+    int interval = 4;         // Strobe hold / Stutter loop length, in frames
+    int fx = TFX_NONE;        // TemporalFx
+    int length = 6;           // echoes (Trail/Feedback/Luma), delay levels (Time Displacement)
+    int step = 1;             // frames between echoes / tiles / levels; Chroma Delay: delay in frames
+    float decay = 0.7f;       // echo k weight = decay^k
+    int blend = 0;            // SegTrailBlend
+    int cleanEnds = 1;        // fade temporal FX out at the end, take current sources on first/last frame
     float fbZoom = 1.05f, fbRotate = 3.0f, fbOffX = 0.0f, fbOffY = 0.0f, fbHue = 0.0f;
+    float keyThresh = 0.6f, keySoft = 0.1f;  // Luma Key Trail
+    float chromaShift = 0.005f;              // Chroma Delay: horizontal chroma offset, frame heights
 
-    bool active() const { return strobe || fx != TFX_NONE; }
+    bool active() const { return srcTime != ST_NORMAL || fx != TFX_NONE; }
 };
 
 // One frame of the current render: interleaved RGBA float, `stride` floats per row.
@@ -57,6 +69,9 @@ public:
     void clear();
     size_t bytes() const { return bytes_; }
 
+    // Source frame time used for frame tq under the Source Time mode (before cache lookup).
+    static int remapSourceTime(int tq, const TemporalSettings& ts, int tFirst, int tLast);
+
     // Stats of the last render (for logging / tests).
     struct Stats { int echoesUsed = 0, echoesMissing = 0, baseRenders = 0; int srcKey = 0; };
     Stats lastStats() const { return stats_; }
@@ -66,13 +81,15 @@ private:
     struct Inputs { std::shared_ptr<Buf> A, B; uint64_t gen; };
     struct Base { uint64_t hash; std::shared_ptr<Buf> img; };
 
-    // Source frame key used for time tq (strobe hold / fallback); -1 = none cached.
-    int sourceKey(int tq, const TemporalSettings& ts, int tFirst, int tLast) const;
+    // Cached source frame used for time tq; -1 if not cached (or, with fallback, the nearest cached).
+    int sourceKey(int tq, const TemporalSettings& ts, int tFirst, int tLast, bool fallback) const;
     // Base (non-temporal) output for frame tq, cached by params hash. Null if its sources are unknown.
     std::shared_ptr<Buf> base(int tq, const TemporalSettings& ts, const ParamsAt& paramsAt, int tFirst, int tLast,
-                              const float* cust, bool forceRender);
+                              const float* cust, bool current);
     void storeInputs(int t, const FrameView& cur);
     void evict(int tNow);
+    void renderEchoMulti(int t, int tFirst, int tLast, const TemporalSettings& ts, const ParamsAt& paramsAt,
+                         const float* cust, float* out, int outStride);
 
     std::mutex mutex_;
     size_t budget_;

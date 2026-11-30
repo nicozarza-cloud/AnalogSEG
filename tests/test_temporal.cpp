@@ -103,7 +103,7 @@ int main(int argc, char** argv)
     }
     {   // Strobe: frame t uses the sources of the start of its hold window
         TemporalEngine eng;
-        TemporalSettings ts; ts.strobe = 1; ts.strobeN = 4;
+        TemporalSettings ts; ts.srcTime = ST_STROBE; ts.interval = 4;
         auto o = play(eng, ts, M_MIX, 0, N - 1);
         for (int t : {5, 6, 7, 9, 14})
             CHECK(maxDiff(o[t], baseRender(M_MIX, t, t / 4 * 4)) == 0, "strobe t=%d not held at %d", t, t / 4 * 4);
@@ -116,7 +116,7 @@ int main(int argc, char** argv)
     }
     {   // Strobe, cold random access: falls back to the current frame, then holds it
         TemporalEngine eng;
-        TemporalSettings ts; ts.strobe = 1; ts.strobeN = 4;
+        TemporalSettings ts; ts.srcTime = ST_STROBE; ts.interval = 4;
         auto o = play(eng, ts, M_MIX, 9, 11);
         CHECK(maxDiff(o[0], baseRender(M_MIX, 9, 9)) == 0, "cold strobe t=9 should use current");
         CHECK(maxDiff(o[2], baseRender(M_MIX, 11, 9)) == 0, "cold strobe t=11 should hold first seen (9)");
@@ -178,6 +178,67 @@ int main(int argc, char** argv)
         CHECK(d == 0, "echo multi tile 1 not from t-2 (diff %g)", d);
         CHECK(maxDiff(o[t], baseRender(M_MULTI, t, t)) > 0.1, "echo multi identical to plain multi");
         writePPM(dir, "echo_multi_t12", o[t]);
+    }
+
+    {   // Stutter: odd blocks of N frames replay the previous block
+        TemporalEngine eng;
+        TemporalSettings ts; ts.srcTime = ST_STUTTER; ts.interval = 4;
+        auto o = play(eng, ts, M_MIX, 0, N - 1);
+        CHECK(maxDiff(o[5], baseRender(M_MIX, 5, 1)) == 0, "stutter t=5 should replay 1");
+        CHECK(maxDiff(o[9], baseRender(M_MIX, 9, 9)) == 0, "stutter t=9 should be live");
+        CHECK(maxDiff(o[14], baseRender(M_MIX, 14, 10)) == 0, "stutter t=14 should replay 10");
+        CHECK(TemporalEngine::remapSourceTime(23, ts, 0, 23) == 23, "stutter last frame not clean");
+    }
+    {   // Rewind: forwards to the middle (11), then backwards
+        TemporalEngine eng;
+        TemporalSettings ts; ts.srcTime = ST_REWIND;
+        auto o = play(eng, ts, M_MIX, 0, N - 1);
+        CHECK(maxDiff(o[11], baseRender(M_MIX, 11, 11)) == 0, "rewind t=11");
+        CHECK(maxDiff(o[15], baseRender(M_MIX, 15, 7)) == 0, "rewind t=15 should show 7");
+        CHECK(maxDiff(o[23], baseRender(M_MIX, 23, 23)) == 0, "rewind last frame not clean");
+        writePPM(dir, "rewind_t15", o[15]);
+    }
+    {   // Time Displacement: circle map -> centre is live, corners are length*step frames old
+        TemporalEngine eng;
+        TemporalSettings ts; ts.fx = TFX_TIME_DISPLACE; ts.length = 6; ts.step = 1;
+        auto o = play(eng, ts, M_MIX, 0, N - 1);
+        const int t = 12;
+        auto live = baseRender(M_MIX, t, t), old = baseRender(M_MIX, t - 6, t - 6);
+        auto px = [&](const std::vector<float>& im, int x, int py) { return &im[((H - 1 - py) * W + x) * 4]; };
+        const int cxp = W / 2, cyp = H / 2;
+        CHECK(std::memcmp(px(o[t], cxp, cyp), px(live, cxp, cyp), 16) == 0, "time displace centre not live");
+        CHECK(std::memcmp(px(o[t], 0, 0), px(old, 0, 0), 16) == 0, "time displace corner not t-6");
+        CHECK(maxDiff(o[23], baseRender(M_MIX, 23, 23)) == 0, "time displace last frame not clean");
+        writePPM(dir, "time_displace_t12", o[t]);
+    }
+    {   // Chroma Delay: luma is the live frame's, chroma comes from t-step
+        TemporalEngine eng;
+        TemporalSettings ts; ts.fx = TFX_CHROMA_DELAY; ts.step = 3; ts.chromaShift = 0.02f;
+        auto o = play(eng, ts, M_MIX, 0, N - 1);
+        auto b = baseRender(M_MIX, 12, 12);
+        double dy = 0;
+        for (int i = 0; i < W * H; ++i) {
+            const float* a = &o[12][i * 4]; const float* q = &b[i * 4];
+            dy = std::max(dy, (double)std::fabs((0.299f * a[0] + 0.587f * a[1] + 0.114f * a[2]) - (0.299f * q[0] + 0.587f * q[1] + 0.114f * q[2])));
+        }
+        CHECK(dy < 1e-4, "chroma delay changed luma (%g)", dy);
+        CHECK(maxDiff(o[12], b) > 0.05, "chroma delay has no effect");
+        CHECK(maxDiff(o[23], baseRender(M_MIX, 23, 23)) < 1e-5, "chroma delay last frame not clean");
+        writePPM(dir, "chroma_delay_t12", o[12]);
+    }
+    {   // Luma Key Trail: only bright echoes persist
+        TemporalEngine eng;
+        TemporalSettings ts; ts.fx = TFX_LUMA_TRAIL; ts.length = 8; ts.decay = 0.85f; ts.keyThresh = 0.6f; ts.keySoft = 0.05f;
+        auto o = play(eng, ts, M_MIX, 0, N - 1);
+        auto b = baseRender(M_MIX, 8, 8);
+        CHECK(maxDiff(o[8], b) > 0.1, "luma trail has no effect");
+        // Bottom rows: B's bar never reached them and A's background is dark -> no key -> unchanged
+        // only where no bright echo passed; the white A bar sweeps every column, so test a pixel
+        // to the right of all past bar positions instead.
+        const int x = 20 + 8 * 12 + 30, ym = 3;
+        CHECK(std::memcmp(&o[8][(ym * W + x) * 4], &b[(ym * W + x) * 4], 16) == 0, "luma trail touched a never-bright pixel");
+        CHECK(maxDiff(o[23], baseRender(M_MIX, 23, 23)) == 0, "luma trail last frame not clean");
+        writePPM(dir, "luma_trail_t08", o[8]);
     }
 
     std::printf(failures ? "%d temporal checks FAILED\n" : "all temporal checks pass\n", failures);

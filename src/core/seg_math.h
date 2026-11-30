@@ -233,7 +233,8 @@ SEG_FN int seg_effective_pattern(struct SegParams P)
 // exactly at 0 / 1 whatever pos / rot / aspect.
 SEG_FN void seg_prepare(struct SegParams* P, SEG_GLOBAL const float* cust)
 {
-    const int pat = seg_effective_pattern(*P);
+    int pat = seg_effective_pattern(*P);
+    if (pat == P_LOGO_ZOOM) pat = P_CIRCLE;   // its wipe doesn't normalise; the map uses a circle
     const float fa = (float)P->width / (float)P->height;
     const float cx = P->posX * fa;
     const float cy = P->posY;
@@ -254,6 +255,58 @@ SEG_FN void seg_prepare(struct SegParams* P, SEG_GLOBAL const float* cust)
     }
     P->normMin = fmin;
     P->normMax = fmax;
+}
+
+// Wipe reveal value w in [0,1] (small = revealed first) at frame-unit (u*fa, v) — the
+// part of seg_pixel shared with the temporal Time Displacement map. `d` is the
+// pattern-space position, (cr, sr) the rotation. P_LOGO_ZOOM is mapped by the caller.
+SEG_FN float seg_wipe_w(struct SegParams P, SEG_GLOBAL const float* cust, int pat, float u, float v, float p,
+                        struct SegF2 d, float cr, float sr)
+{
+    const int cw = P.custW, ch = P.custH;
+    const float fa = (float)P.width / (float)P.height;
+    const float Xq = u * fa;
+    const float Yq = v;
+    const float ls = P.logoScale;
+    float w;
+    if (pat == P_CLOCK) {
+        w = fractf_(seg_atan2(d.x, -d.y) / SEG_TWO_PI);
+    } else if (pat == P_MATRIX) {
+        float n = (float)P.repeats;
+        struct SegF2 q = patXform(Xq, Yq, 0.0f, 0.0f, cr, sr, P.aspect);
+        w = seg_fmax(seg_fabs(fractf_(q.x * n) - 0.5f), seg_fabs(fractf_(q.y * n) - 0.5f)) * 2.0f;
+    } else if (pat == P_GRAD) {
+        w = custSample(cust, cw, ch, u * (float)cw - 0.5f, v * (float)ch - 0.5f);
+    } else {
+        // Normalise against points around the frame edge so the wipe
+        // starts and ends exactly at 0 / 1 whatever pos / rot / aspect.
+        float f = shapeF(pat, d, ls, cust, cw, ch, P.custRange);
+        float fmax = P.normMax;
+        float fmin = P.normMin;
+        int kind = patKind(pat);
+        if (kind == 1) fmin = 0.0f;
+        if (kind == 2) {
+            // First 35% of the move draws the logo itself (inside the
+            // letters), the rest grows its outline out to the frame edge.
+            fmin = P.custMin * ls;
+            w = (f < 0.0f) ? 0.35f * (f - fmin) / seg_fmax(-fmin, 1e-6f)
+                           : 0.35f + 0.65f * f / seg_fmax(fmax, 1e-6f);
+            w = seg_sat(w);
+        } else {
+            w = seg_sat((f - fmin) / seg_fmax(fmax - fmin, 1e-6f));
+        }
+        if (pat == P_BLINDS_H || pat == P_BLINDS_V)
+            w = fractf_(w * (float)P.repeats * 0.9999f);
+    }
+
+    if (P.reverse) w = 1.0f - w;
+
+    if (P.modAmp > 0.0f) {
+        float tc = tangentC(pat, d);
+        w += P.modAmp * seg_sin(SEG_TWO_PI * (P.modFreq * tc + P.modDrift * p));
+        w = (w + P.modAmp) / (1.0f + 2.0f * P.modAmp);
+    }
+    return w;
 }
 
 // ================================================================ entry
@@ -506,44 +559,7 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
         kO = seg_sat(-e / s);
         kB = seg_sat((-e - borderW) / s);
     } else {
-        float w;
-        if (pat == P_CLOCK) {
-            w = fractf_(seg_atan2(d.x, -d.y) / SEG_TWO_PI);
-        } else if (pat == P_MATRIX) {
-            float n = (float)P.repeats;
-            struct SegF2 q = patXform(Xq, Yq, 0.0f, 0.0f, cr, sr, P.aspect);
-            w = seg_fmax(seg_fabs(fractf_(q.x * n) - 0.5f), seg_fabs(fractf_(q.y * n) - 0.5f)) * 2.0f;
-        } else if (pat == P_GRAD) {
-            w = custSample(cust, cw, ch, u * (float)cw - 0.5f, v * (float)ch - 0.5f);
-        } else {
-            // Normalise against points around the frame edge so the wipe
-            // starts and ends exactly at 0 / 1 whatever pos / rot / aspect.
-            float f = shapeF(pat, d, ls, cust, cw, ch, P.custRange);
-            float fmax = P.normMax;
-            float fmin = P.normMin;
-            int kind = patKind(pat);
-            if (kind == 1) fmin = 0.0f;
-            if (kind == 2) {
-                // First 35% of the move draws the logo itself (inside the
-                // letters), the rest grows its outline out to the frame edge.
-                fmin = P.custMin * ls;
-                w = (f < 0.0f) ? 0.35f * (f - fmin) / seg_fmax(-fmin, 1e-6f)
-                               : 0.35f + 0.65f * f / seg_fmax(fmax, 1e-6f);
-                w = seg_sat(w);
-            } else {
-                w = seg_sat((f - fmin) / seg_fmax(fmax - fmin, 1e-6f));
-            }
-            if (pat == P_BLINDS_H || pat == P_BLINDS_V)
-                w = fractf_(w * (float)P.repeats * 0.9999f);
-        }
-
-        if (P.reverse) w = 1.0f - w;
-
-        if (P.modAmp > 0.0f) {
-            float tc = tangentC(pat, d);
-            w += P.modAmp * seg_sin(SEG_TWO_PI * (P.modFreq * tc + P.modDrift * p));
-            w = (w + P.modAmp) / (1.0f + 2.0f * P.modAmp);
-        }
+        const float w = seg_wipe_w(P, cust, pat, u, v, p, d, cr, sr);
 
         const float t = p * (1.0f + s + borderW);
         kO = seg_sat((t - w) / s);
@@ -552,4 +568,23 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
 
     struct SegF4 out = lerp4(A, Bd, kO);
     return lerp4(out, B, kB);
+}
+
+// Reveal map of the current wipe pattern at pixel (px, py) (top-down), in [0,1].
+// Used by Time Displacement. Logo Zoom maps as a circle.
+SEG_FN float seg_pattern_map(struct SegParams P, SEG_GLOBAL const float* cust, int px, int py)
+{
+    const float H = (float)P.height;
+    const float fa = (float)P.width / H;
+    const float X = ((float)px + 0.5f) / H;
+    const float Y = ((float)py + 0.5f) / H;
+    float p = seg_sat(P.progress);
+    if (P.curve == C_S) p = p * p * (3.0f - 2.0f * p);
+    int pat = seg_effective_pattern(P);
+    if (pat == P_LOGO_ZOOM) pat = P_CIRCLE;
+    const float rr = P.rotation * (SEG_TWO_PI / 360.0f);
+    const float cr = seg_cos(rr);
+    const float sr = seg_sin(rr);
+    struct SegF2 d = patXform(X, Y, P.posX * fa, P.posY, cr, sr, P.aspect);
+    return seg_sat(seg_wipe_w(P, cust, pat, X / fa, Y, p, d, cr, sr));
 }
