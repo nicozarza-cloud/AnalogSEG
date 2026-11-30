@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +30,61 @@
 #define kVersionMinor 1
 
 namespace {
+
+// Native file chooser for the path params (the host only shows a text field).
+// Linux: zenity, else kdialog. macOS: AppleScript "choose file". Runs the helper
+// without a shell; Resolve's library path is dropped so the dialog uses system libs.
+// Returns "" if cancelled or no helper is available.
+std::string browseFile(const char* title, const std::string& current)
+{
+    std::string start = current;
+    const size_t slash = start.find_last_of('/');
+    start = slash == std::string::npos ? std::string(std::getenv("HOME") ? std::getenv("HOME") : "/") + "/"
+                                       : start.substr(0, slash + 1);
+    std::vector<std::string> args;
+#ifdef __APPLE__
+    args = {"/usr/bin/osascript", "-e",
+            std::string("POSIX path of (choose file with prompt \"") + title + "\")"};
+#else
+    auto exists = [](const char* p) { return access(p, X_OK) == 0; };
+    if (exists("/usr/bin/zenity"))
+        args = {"/usr/bin/zenity", "--file-selection", std::string("--title=") + title, "--filename=" + start,
+                "--file-filter=Images | *.png *.PNG *.jpg *.JPG *.jpeg *.tga *.psd *.hdr *.exr *.EXR *.bmp",
+                "--file-filter=All files | *"};
+    else if (exists("/usr/bin/kdialog"))
+        args = {"/usr/bin/kdialog", "--title", title, "--getopenfilename", start,
+                "Images (*.png *.jpg *.jpeg *.tga *.psd *.hdr *.exr *.bmp)"};
+    else
+        return "";
+#endif
+    int fds[2];
+    if (pipe(fds) != 0) return "";
+    const pid_t pid = fork();
+    if (pid < 0) { close(fds[0]); close(fds[1]); return ""; }
+    if (pid == 0) {
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]); close(fds[1]);
+        unsetenv("LD_LIBRARY_PATH");
+        unsetenv("LD_PRELOAD");
+        unsetenv("QT_PLUGIN_PATH");
+        std::vector<char*> av;
+        for (auto& a : args) av.push_back(const_cast<char*>(a.c_str()));
+        av.push_back(nullptr);
+        execv(av[0], av.data());
+        _exit(127);
+    }
+    close(fds[1]);
+    std::string outStr;
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(fds[0], buf, sizeof buf)) > 0) outStr.append(buf, (size_t)n);
+    close(fds[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return "";
+    while (!outStr.empty() && (outStr.back() == '\n' || outStr.back() == '\r')) outStr.pop_back();
+    return outStr;
+}
 
 // Debug log: ANALOGSEG_LOG=/path in the environment, or create /tmp/AnalogSEG.log to enable.
 void dbg(const char* fmt, ...)
@@ -127,6 +184,16 @@ public:
     void changedParam(const OFX::InstanceChangedArgs&, const std::string& name) override
     {
         if (name == "clearCache") engine_.clear();
+        if (name == "logoBrowse" || name == "gradBrowse") {
+            const bool logo = name == "logoBrowse";
+            OFX::StringParam* target = logo ? logoFile_ : gradFile_;
+            std::string cur;
+            target->getValue(cur);
+            const std::string picked = browseFile(logo ? "AnalogSEG: Logo File" : "AnalogSEG: Gradient File",
+                                                  normalizeMapPath(cur));
+            dbg("browse %s -> '%s'", name.c_str(), picked.c_str());
+            if (!picked.empty()) target->setValue(picked);
+        }
     }
 
 private:
@@ -509,6 +576,14 @@ public:
         defFile("logoFile", "Logo File",
                 "Image for Logo Grow / Logo Zoom (PNG, JPG, TGA, PSD, HDR, EXR). Mask from alpha, or luma if "
                 "there is no alpha. Without a file the pattern falls back to Star.");
+        auto defBrowse = [&](const char* name, const char* label) {
+            OFX::PushButtonParamDescriptor* b = d.definePushButtonParam(name);
+            b->setLabels(label, label, label);
+            b->setHint("Open a file chooser (or paste / drag a path into the field above)");
+            b->setParent(*gFiles);
+            page->addChild(*b);
+        };
+        defBrowse("logoBrowse", "Browse Logo...");
         page->addChild(*defDouble(d, gFiles, "logoThresh", "Logo Threshold", 0.5, 0.01, 0.99,
                                   "Alpha (or luma) level that separates logo from background"));
         page->addChild(*defBool(d, gFiles, "logoInvert", "Logo Invert", false,
@@ -516,6 +591,7 @@ public:
         defFile("gradFile", "Gradient File",
                 "Grey map for Gradient Map: dark areas are revealed first. 16-bit / EXR keep smooth ramps. "
                 "Without a file the pattern falls back to Horizontal.");
+        defBrowse("gradBrowse", "Browse Gradient...");
         page->addChild(*defBool(d, gFiles, "gradInvert", "Gradient Invert", false));
         {
             OFX::IntParamDescriptor* p = d.defineIntParam("mapRes");

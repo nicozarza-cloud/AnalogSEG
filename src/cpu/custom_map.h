@@ -43,6 +43,10 @@ std::shared_ptr<const CustomMap> buildLogoMap(const LoadedImage& im, const Custo
 std::shared_ptr<const CustomMap> buildGradientMap(const LoadedImage& im, const CustomMapOptions& o,
                                                   std::string* err = nullptr);
 
-// Cached load: keyed by path + mtime + size + options. Process-wide, thread-safe.
+// Clean up a user-typed / pasted path: trims spaces and quotes, decodes file:// URLs
+// (drag & drop), expands ~ and $HOME.
+std::string normalizeMapPath(const std::string& raw);
+
+// Cached load (path goes through normalizeMapPath): keyed by path + mtime + size + options. Process-wide, thread-safe.
 std::shared_ptr<const CustomMap> getCustomMap(const std::string& path, const CustomMapOptions& o,
                                               std::string* err = nullptr);

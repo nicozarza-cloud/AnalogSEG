@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <list>
@@ -255,8 +257,41 @@ std::shared_ptr<const CustomMap> buildGradientMap(const LoadedImage& im, const C
     return map;
 }
 
-std::shared_ptr<const CustomMap> getCustomMap(const std::string& path, const CustomMapOptions& o, std::string* err)
+std::string normalizeMapPath(const std::string& raw)
 {
+    std::string p = raw;
+    auto trim = [&] {
+        const char* ws = " \t\r\n";
+        const size_t a = p.find_first_not_of(ws);
+        p = a == std::string::npos ? std::string() : p.substr(a, p.find_last_not_of(ws) - a + 1);
+    };
+    trim();
+    if (p.size() >= 2 && (p[0] == '"' || p[0] == '\'') && p.back() == p[0]) { p = p.substr(1, p.size() - 2); trim(); }
+    if (p.compare(0, 7, "file://") == 0) {
+        p = p.substr(7);
+        std::string d;   // percent-decode
+        for (size_t i = 0; i < p.size(); ++i) {
+            if (p[i] == '%' && i + 2 < p.size() && std::isxdigit((unsigned char)p[i + 1]) && std::isxdigit((unsigned char)p[i + 2])) {
+                d += (char)std::stoi(p.substr(i + 1, 2), nullptr, 16);
+                i += 2;
+            } else {
+                d += p[i];
+            }
+        }
+        p = d;
+    }
+    const char* home = std::getenv("HOME");
+    if (home) {
+        if (p == "~" || p.compare(0, 2, "~/") == 0) p = home + p.substr(1);
+        else if (p.compare(0, 5, "$HOME") == 0) p = home + p.substr(5);
+        else if (p.compare(0, 7, "${HOME}") == 0) p = home + p.substr(7);
+    }
+    return p;
+}
+
+std::shared_ptr<const CustomMap> getCustomMap(const std::string& rawPath, const CustomMapOptions& o, std::string* err)
+{
+    const std::string path = normalizeMapPath(rawPath);
     struct stat st;
     if (path.empty() || stat(path.c_str(), &st) != 0) {
         if (err) *err = path.empty() ? "no file" : "file not found";
