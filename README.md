@@ -4,8 +4,10 @@ Plugin **OpenFX de transiciones** para DaVinci Resolve que imita las mesas de me
 
 Es el port del prototipo DCTL (`reference/AnalogSEG.dctl`), con lo que el DCTL no podía hacer: **efectos temporales** (strobe, estelas, feedback), **logos y mapas desde archivo** y una interfaz organizada.
 
+![Hoja de contactos: patrones y FX de AnalogSEG a lo largo de la transición](reference/preview_v2.png)
+
 - **Plataformas:** Linux x86_64 con render **CUDA**, macOS Apple Silicon con render **Metal** (macOS 13 o superior), y CPU multihilo como referencia y fallback en ambas.
-- **Probado con:** DaVinci Resolve Studio 21.2.
+- **Probado con:** DaVinci Resolve Studio 21.2 en Linux (CUDA). El backend Metal pasa los tests de sintaxis pero aún no se ha probado en un Mac.
 
 ---
 
@@ -98,7 +100,7 @@ Ondula el borde del wipe: Amount, Frequency y Drift (cuánto se desplaza la onda
 | **Clean Ends** | Apaga el efecto temporal hacia el final para que el último frame sea B puro. |
 | **Clear Frame Cache** | Olvida los frames guardados, por ejemplo después de cambiar los clips de debajo. |
 
-> **Cómo funcionan los efectos temporales:** Resolve no deja que una transición pida frames de otros instantes; `fetchImage(t±k)` devuelve el frame actual. Por eso el plugin **guarda los frames que va viendo** (en VRAM con CUDA, en RAM con CPU; hasta 4 GB) y construye los ecos con ellos.
+> **Cómo funcionan los efectos temporales:** Resolve no deja que una transición pida frames de otros instantes; `fetchImage(t±k)` devuelve el frame actual. Por eso el plugin **guarda los frames que va viendo** (en memoria de GPU con CUDA y Metal, en RAM con CPU; hasta 4 GB) y construye los ecos con ellos.
 >
 > En la práctica: **reproduce la transición una vez** antes de juzgar el resultado. Un frame suelto al que saltas en frío tiene menos ecos. La reproducción y el Deliver renderizan en orden, así que dan el resultado completo.
 
@@ -169,3 +171,16 @@ tests/         golden, tests y herramientas
 reference/     DCTL original, seg_pattern.py, harness
 external/      OFX SDK de Resolve, stb_image, tinyexr
 ```
+
+## Licencia
+
+AnalogSEG se distribuye bajo licencia **MIT** (ver `LICENSE`).
+
+Código de terceros incluido en `external/`, cada uno con su licencia:
+
+| Librería | Licencia |
+|---|---|
+| OpenFX SDK (copia del de DaVinci Resolve) | BSD-3-Clause, `external/openfx-resolve/Support/LICENSE` |
+| stb_image (Sean Barrett) | Dominio público / MIT |
+| tinyexr v1.0.10 (Syoyo Fujita) | BSD-3-Clause, cabecera de `tinyexr.h` |
+| miniz (Rich Geldreich) | MIT, cabecera de `miniz.h` |

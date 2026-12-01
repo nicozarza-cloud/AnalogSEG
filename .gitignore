@@ -3,3 +3,6 @@ reference/dctl_harness/gen.c
 reference/dctl_harness/t
 *.ppm
 .venv/
+__pycache__/
+*.pyc
+.DS_Store
