@@ -20,6 +20,7 @@
   #define seg_fabs    fabs
   #define seg_fmax    fmax
   #define seg_fmin    fmin
+  #define seg_pow     pow
 #else
   #if defined(__CUDACC__)
     #define SEG_FN    static __host__ __device__ __forceinline__
@@ -36,6 +37,7 @@
   #define seg_fabs    fabsf
   #define seg_fmax    fmaxf
   #define seg_fmin    fminf
+  #define seg_pow     powf
 #endif
 
 #define SEG_TWO_PI 6.28318530718f
@@ -309,20 +311,29 @@ SEG_FN float seg_wipe_w(struct SegParams P, SEG_GLOBAL const float* cust, int pa
     return w;
 }
 
+// ================================================================ linear light
+// Sign-preserving power: decode (g) / encode (1/g) timeline values. Alpha untouched.
+SEG_FN float seg_spow(float v, float g) { return v >= 0.0f ? seg_pow(v, g) : -seg_pow(-v, g); }
+SEG_FN struct SegF4 seg_gamma4(struct SegF4 c, float g)
+{
+    if (g <= 0.0f) return c;
+    return f4(seg_spow(c.x, g), seg_spow(c.y, g), seg_spow(c.z, g), c.w);
+}
+
 // ================================================================ entry
-// Returns the output pixel at (px, py), py = 0 at the top of the frame.
-// P must have been through seg_prepare().
-SEG_FN struct SegF4 seg_pixel(struct SegParams P,
+// Pixel in the working space: timeline values, or linear light when P.linGamma > 0.
+SEG_FN struct SegF4 seg_pixel_core(struct SegParams P,
                               SEG_GLOBAL const float* imgA, SEG_GLOBAL const float* imgB,
                               SEG_GLOBAL const float* cust, int px, int py)
 {
     const int Wi = P.width, Hi = P.height;
-#define TAPA(x, y) seg_tap(imgA, P.strideA, Wi, Hi, P.flipY, (x), (y))
-#define TAPB(x, y) seg_tap(imgB, P.strideB, Wi, Hi, P.flipY, (x), (y))
+    const float lg = P.linGamma;
+#define TAPA(x, y) seg_gamma4(seg_tap(imgA, P.strideA, Wi, Hi, P.flipY, (x), (y)), lg)
+#define TAPB(x, y) seg_gamma4(seg_tap(imgB, P.strideB, Wi, Hi, P.flipY, (x), (y)), lg)
     const int cw = P.custW, ch = P.custH;
 
-    const struct SegF4 A = seg_fetch(imgA, P.strideA, Hi, P.flipY, px, py);
-    const struct SegF4 B = seg_fetch(imgB, P.strideB, Hi, P.flipY, px, py);
+    const struct SegF4 A = seg_gamma4(seg_fetch(imgA, P.strideA, Hi, P.flipY, px, py), lg);
+    const struct SegF4 B = seg_gamma4(seg_fetch(imgB, P.strideB, Hi, P.flipY, px, py), lg);
 
     float p = seg_sat(P.progress);
     if (P.curve == C_S) p = p * p * (3.0f - 2.0f * p);
@@ -334,8 +345,8 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
     const float Y = ((float)py + 0.5f) / H;
     const float cx = P.posX * fa;
     const float cy = P.posY;
-    const struct SegF4 Bd = f4(P.borderCol[0], P.borderCol[1], P.borderCol[2], 1.0f);
-    const struct SegF4 Mt = f4(P.dipCol[0], P.dipCol[1], P.dipCol[2], 1.0f);
+    const struct SegF4 Bd = seg_gamma4(f4(P.borderCol[0], P.borderCol[1], P.borderCol[2], 1.0f), lg);
+    const struct SegF4 Mt = seg_gamma4(f4(P.dipCol[0], P.dipCol[1], P.dipCol[2], 1.0f), lg);
     const float borderW = P.borderW;
     const float fxAmount = P.fxAmount;
     const float fxCycles = P.fxCycles;
@@ -587,6 +598,17 @@ SEG_FN struct SegF4 seg_pixel(struct SegParams P,
 
     struct SegF4 out = lerp4(A, Bd, kO);
     return lerp4(out, B, kB);
+}
+
+// Returns the output pixel at (px, py), py = 0 at the top of the frame.
+// P must have been through seg_prepare().
+SEG_FN struct SegF4 seg_pixel(struct SegParams P,
+                              SEG_GLOBAL const float* imgA, SEG_GLOBAL const float* imgB,
+                              SEG_GLOBAL const float* cust, int px, int py)
+{
+    struct SegF4 c = seg_pixel_core(P, imgA, imgB, cust, px, py);
+    if (P.linGamma > 0.0f) c = seg_gamma4(c, 1.0f / P.linGamma);
+    return c;
 }
 
 // Reveal map of the current wipe pattern at pixel (px, py) (top-down), in [0,1].

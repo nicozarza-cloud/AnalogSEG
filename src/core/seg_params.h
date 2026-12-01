@@ -39,6 +39,7 @@ struct SegParams {
     float modAmp, modFreq, modDrift;
     float fxAmount, fxCycles;
     float fieldOff;
+    float linGamma;    // > 0: mix in linear light, decoding the timeline with this power (0 = off, as the DCTL)
 
     // --- per-frame
     float progress;    // transition progress [0,1], before curve

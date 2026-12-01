@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <memory>
@@ -123,6 +126,40 @@ const char* const kPatternLabels[P_COUNT] = {
     "Diamond", "Circle Iris", "Cross", "Clock", "Blinds H", "Blinds V", "Matrix", "Star", "Heart",
     "Logo Grow", "Logo Zoom", "Gradient Map"};
 
+// Presets: "key=value ..." over the defaults (colours as r,g,b). Applying one resets
+// every look parameter first; Custom Files, Exact Endpoints and Linear Light are kept.
+// Indices: see SegMode / SegPattern / TemporalFx / SourceTime.
+struct Preset { const char* name; const char* spec; };
+const Preset kPresets[] = {
+    {"Custom", ""},
+    {"GVG 100 Star Wipe", "mode=0 pattern=14 borderW=0.012 borderCol=0.95,0.8,0.15 soft=0.004"},
+    {"GVG Soft Circle Iris", "mode=0 pattern=8 soft=0.12"},
+    {"Sony Heart Wipe", "mode=0 pattern=15 borderW=0.015 borderCol=1,0.35,0.6 soft=0.005"},
+    {"Clock Wipe", "mode=0 pattern=10 soft=0.01"},
+    {"Videonics Blinds", "mode=0 pattern=11 repeats=10 soft=0.02"},
+    {"Wavy Box", "mode=0 pattern=6 modAmp=0.04 modFreq=8 modDrift=2 borderW=0.01 borderCol=0.2,0.9,1"},
+    {"SD Interlaced Diamond", "mode=0 pattern=7 sdRaster=1 fieldOff=0.008 borderW=0.01"},
+    {"MX50 Mosaic", "mode=5 fxAmount=0.6"},
+    {"MX50 Strobe Mix", "mode=1 srcTime=1 srcInterval=3"},
+    {"MX50 After Image Wipe", "mode=0 pattern=1 tfx=1 trailLen=8 trailDecay=0.75 borderW=0.01"},
+    {"MX50 Multi Strobe", "mode=10 tfx=3 trailStep=2 borderW=0.01 fxCycles=4"},
+    {"Toaster Spin Zoom", "mode=11 borderW=0.02 borderCol=0.9,0.9,0.9 fxCycles=1"},
+    {"Toaster Spin Trail", "mode=11 borderW=0.02 fxCycles=1.5 tfx=1 trailLen=6 trailDecay=0.7"},
+    {"ADO Card Flip", "mode=12 fxAmount=0.6"},
+    {"Quantel Page Turn", "mode=13 fxAmount=0.4 rotation=-30"},
+    {"CVI Psychedelic", "mode=8 fxAmount=0.8 fxCycles=4 tfx=2 fbZoom=1.04 fbRotate=2 fbHue=0.06 trailLen=8"},
+    {"CVI Kaleidoscope", "mode=9 fxCycles=6 fxAmount=0.7"},
+    {"Video Feedback Tunnel", "mode=1 tfx=2 fbZoom=0.92 fbRotate=5 fbHue=0.04 trailLen=12 trailDecay=0.8 trailBlend=1"},
+    {"Luma Key Trail Mix", "mode=1 tfx=4 trailLen=10 trailDecay=0.85 keyThresh=0.55"},
+    {"Time Displacement Iris", "mode=0 pattern=8 tfx=5 trailLen=10 trailStep=2"},
+    {"VHS Chroma Delay Dip", "mode=4 tfx=6 trailStep=3 chromaShift=0.012"},
+    {"Rewind Mix", "mode=1 srcTime=3"},
+    {"Nega Flash Cut", "mode=7 fxAmount=0.3"},
+    {"Ripple Dissolve", "mode=14 fxAmount=0.6 fxCycles=6"},
+    {"Logo Grow (needs Logo File)", "mode=0 pattern=16 borderW=0.01 soft=0.005"},
+};
+const int kPresetCount = (int)(sizeof(kPresets) / sizeof(kPresets[0]));
+
 class AnalogSEGPlugin : public OFX::ImageEffect
 {
 public:
@@ -177,12 +214,26 @@ public:
         logoInvert_ = fetchBooleanParam("logoInvert");
         gradInvert_ = fetchBooleanParam("gradInvert");
         mapRes_ = fetchIntParam("mapRes");
+        preset_ = fetchChoiceParam("preset");
+        linearMix_ = fetchBooleanParam("linearMix");
+        linGamma_ = fetchDoubleParam("linGamma");
+        registerParams();
+        updateVisibility();
     }
 
     void render(const OFX::RenderArguments& args) override;
     void purgeCaches() override { engine_.clear(); }
-    void changedParam(const OFX::InstanceChangedArgs&, const std::string& name) override
+    void changedParam(const OFX::InstanceChangedArgs& args, const std::string& name) override
     {
+        if (applying_) return;
+        if (name == "preset" && args.reason == OFX::eChangeUserEdit) {
+            int idx = 0;
+            preset_->getValue(idx);
+            applyPreset(idx);
+        }
+        static const char* const kVisDrivers[] = {"preset", "mode", "pattern", "tfx", "srcTime", "sdRaster", "linearMix"};
+        for (const char* d : kVisDrivers)
+            if (name == d) { updateVisibility(); break; }
         if (name == "clearCache") engine_.clear();
         if (name == "logoBrowse" || name == "gradBrowse") {
             const bool logo = name == "logoBrowse";
@@ -198,6 +249,10 @@ public:
 
 private:
     SegParams gatherParams(double t, const CustomMap* map = nullptr);
+    void registerParams();
+    void applyPreset(int idx);
+    void updateVisibility();
+    void show(const char* name, bool on);
     // Custom map the current pattern needs at time t (null: none / failed -> Star / Horizontal fallback).
     std::shared_ptr<const CustomMap> customMapFor(double t);
     TemporalSettings gatherTemporal(double t);
@@ -218,6 +273,14 @@ private:
     OFX::BooleanParam *logoInvert_, *gradInvert_;
     OFX::IntParam* mapRes_;
     std::string lastMapErr_;
+    OFX::ChoiceParam* preset_;
+    OFX::BooleanParam* linearMix_;
+    OFX::DoubleParam* linGamma_;
+    // name -> param (visibility), name -> setter (presets), resetters (look params only)
+    std::map<std::string, OFX::Param*> params_;
+    std::map<std::string, std::function<void(const std::vector<double>&)>> setters_;
+    std::vector<std::function<void()>> resetters_;
+    bool applying_ = false;
     TemporalEngine engine_;
 #ifdef SEG_WITH_CUDA
     std::mutex devMapMutex_;
@@ -245,6 +308,167 @@ TemporalSettings AnalogSEGPlugin::gatherTemporal(double t)
     ts.keySoft = (float)keySoft_->getValueAtTime(t);
     ts.chromaShift = (float)chromaShift_->getValueAtTime(t);
     return ts;
+}
+
+void AnalogSEGPlugin::registerParams()
+{
+    // Params a preset must not touch.
+    static const char* const kKeep[] = {"logoFile", "gradFile", "logoThresh", "logoInvert", "gradInvert", "mapRes",
+                                        "exactEndpoints", "linearMix", "linGamma", "preset"};
+    auto keep = [](const std::string& n) {
+        for (const char* k : kKeep) if (n == k) return true;
+        return false;
+    };
+    auto add = [&](const std::string& n, OFX::Param* p, std::function<void(const std::vector<double>&)> set,
+                   std::function<void()> reset) {
+        params_[n] = p;
+        setters_[n] = std::move(set);
+        if (!keep(n)) resetters_.push_back(std::move(reset));
+    };
+    auto dbl = [&](const char* n) {
+        OFX::DoubleParam* p = fetchDoubleParam(n);
+        add(n, p, [p](const std::vector<double>& v) { p->setValue(v[0]); }, [p] { p->setValue(p->getDefault()); });
+    };
+    auto integer = [&](const char* n) {
+        OFX::IntParam* p = fetchIntParam(n);
+        add(n, p, [p](const std::vector<double>& v) { p->setValue((int)std::lround(v[0])); },
+            [p] { p->setValue(p->getDefault()); });
+    };
+    auto choice = [&](const char* n) {
+        OFX::ChoiceParam* p = fetchChoiceParam(n);
+        add(n, p, [p](const std::vector<double>& v) { p->setValue((int)std::lround(v[0])); }, [p] {
+            int d = 0;
+            p->getDefault(d);
+            p->setValue(d);
+        });
+    };
+    auto boolean = [&](const char* n) {
+        OFX::BooleanParam* p = fetchBooleanParam(n);
+        add(n, p, [p](const std::vector<double>& v) { p->setValue(v[0] != 0.0); }, [p] {
+            bool d = false;
+            p->getDefault(d);
+            p->setValue(d);
+        });
+    };
+    auto rgb = [&](const char* n) {
+        OFX::RGBParam* p = fetchRGBParam(n);
+        add(n, p, [p](const std::vector<double>& v) { if (v.size() >= 3) p->setValue(v[0], v[1], v[2]); }, [p] {
+            double r, g, b;
+            p->getDefault(r, g, b);
+            p->setValue(r, g, b);
+        });
+    };
+    auto other = [&](const char* n, OFX::Param* p) { params_[n] = p; };
+
+    for (const char* n : {"mode", "curve", "pattern", "sdStd", "srcTime", "tfx", "trailBlend", "preset"}) choice(n);
+    for (const char* n : {"exactEndpoints", "reverse", "sdRaster", "cleanEnds", "logoInvert", "gradInvert", "linearMix"})
+        boolean(n);
+    for (const char* n : {"repeats", "srcInterval", "trailLen", "trailStep", "mapRes"}) integer(n);
+    for (const char* n : {"posX", "posY", "aspect", "rotation", "logoScale", "soft", "borderW", "modAmp", "modFreq",
+                          "modDrift", "fxAmount", "fxCycles", "fieldOff", "trailDecay", "fbZoom", "fbRotate", "fbOffX",
+                          "fbOffY", "fbHue", "keyThresh", "keySoft", "chromaShift", "logoThresh", "linGamma"})
+        dbl(n);
+    for (const char* n : {"borderCol", "dipCol"}) rgb(n);
+    other("logoFile", logoFile_);
+    other("gradFile", gradFile_);
+    for (const char* n : {"logoBrowse", "gradBrowse", "clearCache"}) other(n, fetchPushButtonParam(n));
+    for (const char* n : {"grpPattern", "grpFiles", "grpEdge", "grpMod", "grpFx", "grpAnalog", "grpTemporal"})
+        other(n, fetchGroupParam(n));
+}
+
+void AnalogSEGPlugin::applyPreset(int idx)
+{
+    if (idx <= 0 || idx >= kPresetCount) return;   // "Custom": leave everything as is
+    applying_ = true;
+    for (auto& r : resetters_) r();
+    std::istringstream in(kPresets[idx].spec);
+    std::string kv;
+    while (in >> kv) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = kv.substr(0, eq);
+        std::vector<double> vals;
+        std::stringstream vs(kv.substr(eq + 1));
+        std::string item;
+        while (std::getline(vs, item, ',')) vals.push_back(std::atof(item.c_str()));
+        auto it = setters_.find(key);
+        if (it != setters_.end() && !vals.empty()) it->second(vals);
+        else dbg("preset '%s': unknown key %s", kPresets[idx].name, key.c_str());
+    }
+    applying_ = false;
+    engine_.clear();
+    dbg("preset applied: %s", kPresets[idx].name);
+}
+
+void AnalogSEGPlugin::show(const char* name, bool on)
+{
+    auto it = params_.find(name);
+    if (it == params_.end()) return;
+    it->second->setEnabled(on);
+    it->second->setIsSecret(!on);
+}
+
+// Hide what the current Mode / Pattern / Temporal FX doesn't use.
+void AnalogSEGPlugin::updateVisibility()
+{
+    int mode = 0, pat = 0, fx = 0, st = 0;
+    mode_->getValue(mode);
+    pattern_->getValue(pat);
+    tfx_->getValue(fx);
+    srcTime_->getValue(st);
+    const bool sd = sdRaster_->getValue();
+    const bool wipe = mode == M_WIPE;
+    const bool usesPattern = wipe || fx == TFX_TIME_DISPLACE;
+    const bool logo = usesPattern && (pat == P_LOGO_GROW || pat == P_LOGO_ZOOM);
+    const bool grad = usesPattern && pat == P_GRAD;
+    auto in = [&](std::initializer_list<int> l, int v) {
+        for (int x : l) if (x == v) return true;
+        return false;
+    };
+
+    show("grpPattern", usesPattern || in({M_KALEIDO, M_RIPPLE, M_SPIN, M_PAGE}, mode));
+    for (const char* n : {"pattern", "reverse", "aspect"}) show(n, usesPattern);
+    for (const char* n : {"posX", "posY"}) show(n, usesPattern || in({M_KALEIDO, M_RIPPLE, M_SPIN}, mode));
+    show("rotation", usesPattern || mode == M_PAGE);
+    show("repeats", usesPattern && in({P_BLINDS_H, P_BLINDS_V, P_MATRIX}, pat));
+    show("logoScale", logo);
+
+    show("grpFiles", logo || grad);
+    for (const char* n : {"logoFile", "logoBrowse", "logoThresh", "logoInvert"}) show(n, logo);
+    for (const char* n : {"gradFile", "gradBrowse", "gradInvert"}) show(n, grad);
+    show("mapRes", logo || grad);
+
+    const bool border = wipe || in({M_MULTI, M_SPIN}, mode);
+    const bool matte = in({M_DIP, M_FLIP}, mode);
+    show("grpEdge", border || matte);
+    show("soft", wipe);
+    show("borderW", border);
+    show("borderCol", border);
+    show("dipCol", matte);
+
+    show("grpMod", wipe);
+    for (const char* n : {"modAmp", "modFreq", "modDrift"}) show(n, wipe);
+
+    const bool amount = in({M_MOSAIC, M_PAINT, M_NEGA, M_PSYCHO, M_KALEIDO, M_FLIP, M_PAGE, M_RIPPLE}, mode);
+    const bool cycles = in({M_PSYCHO, M_KALEIDO, M_MULTI, M_SPIN, M_RIPPLE}, mode);
+    show("grpFx", amount || cycles);
+    show("fxAmount", amount);
+    show("fxCycles", cycles);
+
+    show("sdStd", sd);
+    show("fieldOff", sd);
+
+    show("srcInterval", st == ST_STROBE || st == ST_STUTTER);
+    show("trailLen", in({TFX_TRAIL, TFX_FEEDBACK, TFX_LUMA_TRAIL, TFX_TIME_DISPLACE}, fx));
+    show("trailStep", fx != TFX_NONE);
+    show("trailDecay", in({TFX_TRAIL, TFX_FEEDBACK, TFX_LUMA_TRAIL}, fx));
+    show("trailBlend", in({TFX_TRAIL, TFX_FEEDBACK}, fx));
+    show("cleanEnds", fx != TFX_NONE || st != ST_NORMAL);
+    for (const char* n : {"fbZoom", "fbRotate", "fbOffX", "fbOffY", "fbHue"}) show(n, fx == TFX_FEEDBACK);
+    for (const char* n : {"keyThresh", "keySoft"}) show(n, fx == TFX_LUMA_TRAIL);
+    show("chromaShift", fx == TFX_CHROMA_DELAY);
+
+    show("linGamma", linearMix_->getValue());
 }
 
 std::shared_ptr<const CustomMap> AnalogSEGPlugin::customMapFor(double t)
@@ -300,6 +524,7 @@ SegParams AnalogSEGPlugin::gatherParams(double t, const CustomMap* map)
     P.fxCycles = (float)fxCycles_->getValueAtTime(t);
     P.fieldOff = (float)fieldOff_->getValueAtTime(t);
     if (map) map->apply(P);
+    P.linGamma = linearMix_->getValueAtTime(t) ? (float)linGamma_->getValueAtTime(t) : 0.0f;
 
     // Resolve samples progress at frame centres: T = (t + 0.5) / N, never 0 or 1.
     // "Exact endpoints" remaps so the first frame is pure A and the last pure B.
@@ -534,10 +759,22 @@ public:
 
         OFX::GroupParamDescriptor* gMode = defGroup(d, "grpMode", "Mode");
         page->addChild(*gMode);
+        {
+            std::vector<const char*> names;
+            for (const Preset& pr : kPresets) names.push_back(pr.name);
+            OFX::ChoiceParamDescriptor* p = defChoice(d, gMode, "preset", "Preset", names.data(), kPresetCount, 0);
+            p->setHint("Loads a classic look (resets the look parameters; keeps Custom Files and Linear Light)");
+            page->addChild(*p);
+        }
         page->addChild(*defChoice(d, gMode, "mode", "Mode", kModeLabels, M_COUNT, M_WIPE));
         page->addChild(*defChoice(d, gMode, "curve", "Fader Curve", kCurves, 2, C_LIN));
         page->addChild(*defBool(d, gMode, "exactEndpoints", "Exact Endpoints", true,
                                 "First frame is pure outgoing clip, last frame pure incoming clip"));
+
+        page->addChild(*defBool(d, gMode, "linearMix", "Linear Light Mix", false,
+                                "Mix in linear light instead of on timeline values (the hardware mixed gamma-encoded video)"));
+        page->addChild(*defDouble(d, gMode, "linGamma", "Timeline Gamma", 2.4, 1.0, 3.0,
+                                  "Power used to linearise the timeline (2.4 Rec.709/BT.1886, 2.2 sRGB-ish)"));
 
         OFX::GroupParamDescriptor* gPat = defGroup(d, "grpPattern", "Pattern");
         page->addChild(*gPat);

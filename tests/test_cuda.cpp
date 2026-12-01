@@ -25,8 +25,9 @@ int main()
     cudaMemcpy(dA, A.data(), N * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(dB, B.data(), N * 4, cudaMemcpyHostToDevice);
 
-    struct Var { float soft, border, mod, rot; int rev, sd, curve; float field; };
-    const Var vars[] = {{0, 0, 0, 0, 0, 0, 0, 0}, {0.08f, 0.03f, 0.05f, 30, 1, 0, 1, 0}, {0.02f, 0.02f, 0, -15, 0, 1, 0, 0.03f}};
+    struct Var { float soft, border, mod, rot; int rev, sd, curve; float field; float lin; };
+    const Var vars[] = {{0, 0, 0, 0, 0, 0, 0, 0, 0}, {0.08f, 0.03f, 0.05f, 30, 1, 0, 1, 0, 0},
+                        {0.02f, 0.02f, 0, -15, 0, 1, 0, 0.03f, 0}, {0.05f, 0.02f, 0, 10, 0, 0, 0, 0, 2.4f}};
     const float prog[] = {0.0f, 0.15f, 0.4f, 0.5f, 0.73f, 1.0f};
     int total = 0, fails = 0;
     double worst = 1e9;
@@ -37,7 +38,7 @@ int main()
                     for (float pr : prog) {
                         SegParams P = segDefaultParams();
                         P.mode = mode; P.pattern = pat; P.soft = v.soft; P.borderW = v.border; P.modAmp = v.mod;
-                        P.rotation = v.rot; P.reverse = v.rev; P.sdRaster = v.sd; P.curve = v.curve; P.fieldOff = v.field;
+                        P.rotation = v.rot; P.reverse = v.rev; P.sdRaster = v.sd; P.curve = v.curve; P.fieldOff = v.field; P.linGamma = v.lin;
                         P.posX = 0.4f; P.posY = 0.55f; P.progress = pr;
                         P.width = W; P.height = H; P.strideA = P.strideB = W * 4; P.flipY = flip;
                         segRenderCPU(P, A.data(), B.data(), nullptr, oc.data(), W * 4, 0, 0, W, H, 1);
@@ -57,6 +58,22 @@ int main()
                                    int(&v - vars), flip, pr, psnr, bad);
                         }
                     }
+    // Linear light: a 50% Mix must equal ((a^g + b^g) / 2)^(1/g).
+    {
+        SegParams P = segDefaultParams();
+        P.mode = M_MIX; P.progress = 0.5f; P.linGamma = 2.4f;
+        P.width = W; P.height = H; P.strideA = P.strideB = W * 4; P.flipY = 0;
+        segRenderCPU(P, A.data(), B.data(), nullptr, oc.data(), W * 4, 0, 0, W, H, 1);
+        double m = 0;
+        for (int i = 0; i < N; ++i) {
+            if (i % 4 == 3) continue;
+            const double e = std::pow(0.5 * (std::pow(A[i], 2.4) + std::pow(B[i], 2.4)), 1 / 2.4);
+            m = std::fmax(m, std::fabs(e - oc[i]));
+        }
+        ++total;
+        if (m > 1e-4) { ++fails; printf("FAIL linear mix: max err %.2e\n", m); }
+    }
+
     // Custom maps: logo SDF and gradient built from a synthetic image, uploaded to the device.
     {
         LoadedImage im;
