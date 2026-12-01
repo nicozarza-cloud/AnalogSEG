@@ -59,7 +59,7 @@ struct SegParams {
     float normMin, normMax;  // pattern value range over the frame perimeter
 };
 
-#ifdef __cplusplus
+#if defined(__cplusplus) && !defined(__METAL_VERSION__)
 // Defaults identical to the DCTL UI defaults.
 inline SegParams segDefaultParams()
 {

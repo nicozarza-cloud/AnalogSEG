@@ -10,7 +10,7 @@
 #include "seg_params.h"
 
 #if defined(__METAL_VERSION__)
-  #define SEG_FN      static inline
+  #define SEG_FN      inline
   #define SEG_GLOBAL  device
   #define seg_sin     sin
   #define seg_cos     cos
@@ -233,6 +233,7 @@ SEG_FN int seg_effective_pattern(struct SegParams P)
 // Per-frame constants. Call once on the host before rendering (all backends).
 // Normalise against points around the frame edge so the wipe starts and ends
 // exactly at 0 / 1 whatever pos / rot / aspect.
+#ifndef __METAL_VERSION__   // host only (thread pointer)
 SEG_FN void seg_prepare(struct SegParams* P, SEG_GLOBAL const float* cust)
 {
     int pat = seg_effective_pattern(*P);
@@ -258,6 +259,7 @@ SEG_FN void seg_prepare(struct SegParams* P, SEG_GLOBAL const float* cust)
     P->normMin = fmin;
     P->normMax = fmax;
 }
+#endif
 
 // Wipe reveal value w in [0,1] (small = revealed first) at frame-unit (u*fa, v) — the
 // part of seg_pixel shared with the temporal Time Displacement map. `d` is the
@@ -283,19 +285,19 @@ SEG_FN float seg_wipe_w(struct SegParams P, SEG_GLOBAL const float* cust, int pa
         // Normalise against points around the frame edge so the wipe
         // starts and ends exactly at 0 / 1 whatever pos / rot / aspect.
         float f = shapeF(pat, d, ls, cust, cw, ch, P.custRange);
-        float fmax = P.normMax;
-        float fmin = P.normMin;
+        float fHi = P.normMax;
+        float fLo = P.normMin;
         int kind = patKind(pat);
-        if (kind == 1) fmin = 0.0f;
+        if (kind == 1) fLo = 0.0f;
         if (kind == 2) {
             // First 35% of the move draws the logo itself (inside the
             // letters), the rest grows its outline out to the frame edge.
-            fmin = P.custMin * ls;
-            w = (f < 0.0f) ? 0.35f * (f - fmin) / seg_fmax(-fmin, 1e-6f)
-                           : 0.35f + 0.65f * f / seg_fmax(fmax, 1e-6f);
+            fLo = P.custMin * ls;
+            w = (f < 0.0f) ? 0.35f * (f - fLo) / seg_fmax(-fLo, 1e-6f)
+                           : 0.35f + 0.65f * f / seg_fmax(fHi, 1e-6f);
             w = seg_sat(w);
         } else {
-            w = seg_sat((f - fmin) / seg_fmax(fmax - fmin, 1e-6f));
+            w = seg_sat((f - fLo) / seg_fmax(fHi - fLo, 1e-6f));
         }
         if (pat == P_BLINDS_H || pat == P_BLINDS_V)
             w = fractf_(w * (float)P.repeats * 0.9999f);

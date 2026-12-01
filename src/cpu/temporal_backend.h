@@ -25,12 +25,12 @@ struct SegCust {
 class TemporalBackend
 {
 public:
-    enum Kind { CPU = 0, CUDA = 1 };
+    enum Kind { CPU = 0, CUDA = 1, METAL = 2 };
     using Img = std::shared_ptr<float>;
 
     virtual ~TemporalBackend() = default;
     virtual Kind kind() const = 0;
-    // Called at the start of every engine render (CUDA: the host's stream).
+    // Called at the start of every engine render (CUDA: the host's stream; Metal: its command queue).
     virtual void begin(void* stream) { (void)stream; }
     // Called when the engine render returns (CUDA: marks the work queued on the stream).
     virtual void end() {}

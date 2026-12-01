@@ -20,9 +20,11 @@
 #include "render_cpu.h"
 #include "seg_params.h"
 #include "temporal.h"
-#ifdef SEG_WITH_CUDA
+#if defined(SEG_WITH_CUDA)
 #include "render_cuda.h"
 #include "temporal_cuda.h"
+#elif defined(SEG_WITH_METAL)
+#include "render_metal.h"
 #endif
 
 #define kPluginName "AnalogSEG"
@@ -31,6 +33,53 @@
 #define kPluginDescription "Analog vision-mixer wipes, mixes and cheesy 80s/90s DVE transitions"
 #define kVersionMajor 0
 #define kVersionMinor 1
+
+
+// ------------------------------------------------------------------ GPU layer
+// One host GPU API per platform: CUDA on Linux, Metal on macOS. `q` is the host's
+// CUDA stream / Metal command queue; image pointers are device pointers / MTLBuffers.
+#if defined(SEG_WITH_CUDA) || defined(SEG_WITH_METAL)
+#define SEG_WITH_GPU 1
+namespace gpu {
+#if defined(SEG_WITH_CUDA)
+const char* const kName = "CUDA";
+const TemporalBackend::Kind kKind = TemporalBackend::CUDA;
+using Map = SegCudaMap;
+inline bool enabled(const OFX::RenderArguments& a) { return a.isEnabledCudaRender; }
+inline void* queue(const OFX::RenderArguments& a) { return a.pCudaStream; }
+inline bool render(const SegParams& P, const float* A, const float* B, const SegCust& c, float* out, int outStride,
+                   int x0, int y0, int x1, int y1, void* q)
+{
+    return segRenderCUDA(P, A, B, c.host, c.dev, out, outStride, x0, y0, x1, y1, q);
+}
+inline bool clear(float* out, int outStride, int x0, int y0, int x1, int y1, void* q)
+{
+    return segCudaClear(out + (long)y0 * outStride + x0 * 4, outStride, 4 * (x1 - x0), y1 - y0, q);
+}
+inline std::unique_ptr<TemporalBackend> backend() { return makeCudaTemporalBackend(); }
+inline bool check() { return segCudaCheck(); }
+inline const char* lastError() { return segCudaLastError(); }
+#else
+const char* const kName = "Metal";
+const TemporalBackend::Kind kKind = TemporalBackend::METAL;
+using Map = SegMetalMap;
+inline bool enabled(const OFX::RenderArguments& a) { return a.isEnabledMetalRender; }
+inline void* queue(const OFX::RenderArguments& a) { return a.pMetalCmdQ; }
+inline bool render(const SegParams& P, const float* A, const float* B, const SegCust& c, float* out, int outStride,
+                   int x0, int y0, int x1, int y1, void* q)
+{
+    return segRenderMetal(P, A, B, c.host, c.dev, out, outStride, x0, y0, x1, y1, q);
+}
+inline bool clear(float* out, int outStride, int x0, int y0, int x1, int y1, void* q)
+{
+    return segMetalClear(out, outStride, x0, y0, x1, y1, q);
+}
+inline std::unique_ptr<TemporalBackend> backend() { return makeMetalTemporalBackend(); }
+inline bool check() { return segMetalLastError()[0] == 0; }   // pipeline compile errors stick
+inline const char* lastError() { return segMetalLastError(); }
+#endif
+}  // namespace gpu
+#endif
 
 namespace {
 
@@ -282,9 +331,9 @@ private:
     std::vector<std::function<void()>> resetters_;
     bool applying_ = false;
     TemporalEngine engine_;
-#ifdef SEG_WITH_CUDA
+#ifdef SEG_WITH_GPU
     std::mutex devMapMutex_;
-    SegCudaMap devMap_;
+    gpu::Map devMap_;
 #endif
 };
 
@@ -563,30 +612,31 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     float* out = static_cast<float*>(dst->getPixelData());
     const int outStride = dst->getRowBytes() / (int)sizeof(float);
     const OfxRectI rw = args.renderWindow;
-#ifdef SEG_WITH_CUDA
-    const bool gpu = args.isEnabledCudaRender;
-    void* stream = args.pCudaStream;
+#ifdef SEG_WITH_GPU
+    const bool useGpu = gpu::enabled(args);
+    void* q = gpu::queue(args);
+    const char* gpuName = gpu::kName;
 #else
-    const bool gpu = false;
+    const bool useGpu = false;
+    void* q = nullptr;
+    const char* gpuName = "none";
 #endif
     auto gpuFail = [&](const char* what) {
-#ifdef SEG_WITH_CUDA
-        dbg("CUDA %s failed: %s", what, segCudaLastError());
+#ifdef SEG_WITH_GPU
+        dbg("%s %s failed: %s", gpuName, what, gpu::lastError());
 #endif
         OFX::throwSuiteStatusException(kOfxStatFailed);
     };
+    const int wx0 = rw.x1 - db.x1, wy0 = rw.y1 - db.y1, wx1 = rw.x2 - db.x1, wy1 = rw.y2 - db.y1;
 
     if (!ia) {
-#ifdef SEG_WITH_CUDA
-        if (gpu) {
-            if (!segCudaClear(out + (long)(rw.y1 - db.y1) * outStride + (rw.x1 - db.x1) * 4, outStride,
-                              4 * (rw.x2 - rw.x1), rw.y2 - rw.y1, stream))
-                gpuFail("clear");
+#ifdef SEG_WITH_GPU
+        if (useGpu) {
+            if (!gpu::clear(out, outStride, wx0, wy0, wx1, wy1, q)) gpuFail("clear");
             return;
         }
 #endif
-        for (int y = rw.y1; y < rw.y2; ++y)
-            std::memset(out + (long)(y - db.y1) * outStride + (rw.x1 - db.x1) * 4, 0, sizeof(float) * 4 * (rw.x2 - rw.x1));
+        for (int y = wy0; y < wy1; ++y) std::memset(out + (long)y * outStride + wx0 * 4, 0, sizeof(float) * 4 * (wx1 - wx0));
         return;
     }
     const float* pa = static_cast<const float*>(ia->getPixelData());
@@ -599,10 +649,10 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     if (map) {
         cust.host = map->data.data();
         cust.id = map->id;
-#ifdef SEG_WITH_CUDA
-        if (gpu) {
+#ifdef SEG_WITH_GPU
+        if (useGpu) {
             std::lock_guard<std::mutex> lk(devMapMutex_);
-            cust.dev = devMap_.ensure(map->data.data(), map->data.size(), map->id, stream);
+            cust.dev = devMap_.ensure(map->data.data(), map->data.size(), map->id, q);
             if (!cust.dev) gpuFail("custom map upload");
         }
 #endif
@@ -613,28 +663,23 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     if (ts.active()) {
         const OfxRangeD fr = dst_->getFrameRange();
         const int tFirst = (int)std::lround(fr.min), tLast = (int)std::lround(fr.max);
-        // The engine's frame cache lives where the images are: VRAM under CUDA, RAM otherwise.
-        const TemporalBackend::Kind want = gpu ? TemporalBackend::CUDA : TemporalBackend::CPU;
+        // The engine's frame cache lives where the images are: VRAM on GPU, RAM otherwise.
+#ifdef SEG_WITH_GPU
+        const TemporalBackend::Kind want = useGpu ? gpu::kKind : TemporalBackend::CPU;
         if (engine_.backendKind() != want) {
-#ifdef SEG_WITH_CUDA
-            engine_.useBackend(gpu ? makeCudaTemporalBackend() : makeCpuTemporalBackend());
-#endif
-            dbg("temporal backend -> %s", gpu ? "CUDA" : "CPU");
+            engine_.useBackend(useGpu ? gpu::backend() : makeCpuTemporalBackend());
+            dbg("temporal backend -> %s", useGpu ? gpuName : "CPU");
         }
-#ifdef SEG_WITH_CUDA
-        void* tstream = gpu ? stream : nullptr;
-#else
-        void* tstream = nullptr;
 #endif
         if (!engine_.render((int)std::lround(t), tFirst, tLast, ts, [this, mp](int tq) { return gatherParams(tq, mp); },
-                            FrameView{pa, pb, strideA, strideB}, W, H, 1, cust, out, outStride, tstream))
+                            FrameView{pa, pb, strideA, strideB}, W, H, 1, cust, out, outStride, useGpu ? q : nullptr))
             gpuFail("temporal render (out of memory?)");
-#ifdef SEG_WITH_CUDA
-        if (gpu && !segCudaCheck()) gpuFail("temporal kernels");
+#ifdef SEG_WITH_GPU
+        if (useGpu && !gpu::check()) gpuFail("temporal kernels");
 #endif
         const TemporalEngine::Stats st = engine_.lastStats();
         dbg("t=%.1f range=[%d,%d] seq=%d gpu=%d fx=%d srcTime=%d src=%d echoes used=%d missing=%d baseRenders=%d cacheMB=%zu",
-            t, tFirst, tLast, (int)args.sequentialRenderStatus, (int)gpu, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
+            t, tFirst, tLast, (int)args.sequentialRenderStatus, (int)useGpu, ts.fx, ts.srcTime, st.srcKey, st.echoesUsed,
             st.echoesMissing, st.baseRenders, engine_.bytes() >> 20);
         return;
     }
@@ -646,17 +691,15 @@ void AnalogSEGPlugin::render(const OFX::RenderArguments& args)
     P.strideB = strideB;
     P.flipY = 1;  // OFX: memory row 0 is the bottom of the frame
 
-    if (gpu) {
-#ifdef SEG_WITH_CUDA
-        if (!segRenderCUDA(P, pa, pb, cust.host, cust.dev, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1,
-                           rw.y2 - db.y1, stream))
-            gpuFail("render");
+#ifdef SEG_WITH_GPU
+    if (useGpu) {
+        if (!gpu::render(P, pa, pb, cust, out, outStride, wx0, wy0, wx1, wy1, q)) gpuFail("render");
         static bool once = false;
-        if (!once) { once = true; dbg("CUDA render path active (stream=%p, %dx%d)", stream, W, H); }
-#endif
+        if (!once) { once = true; dbg("%s render path active (queue=%p, %dx%d)", gpuName, q, W, H); }
         return;
     }
-    segRenderCPU(P, pa, pb, cust.host, out, outStride, rw.x1 - db.x1, rw.y1 - db.y1, rw.x2 - db.x1, rw.y2 - db.y1);
+#endif
+    segRenderCPU(P, pa, pb, cust.host, out, outStride, wx0, wy0, wx1, wy1);
 }
 
 // ------------------------------------------------------------------ descriptor helpers
@@ -730,9 +773,11 @@ public:
         d.setTemporalClipAccess(false);
         d.setRenderTwiceAlways(false);
         d.setSupportsMultipleClipPARs(false);
-#ifdef SEG_WITH_CUDA
+#if defined(SEG_WITH_CUDA)
         d.setSupportsCudaRender(true);
         d.setSupportsCudaStream(true);
+#elif defined(SEG_WITH_METAL)
+        d.setSupportsMetalRender(true);
 #endif
     }
 

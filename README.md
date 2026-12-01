@@ -4,7 +4,7 @@ Plugin **OpenFX de transiciones** para DaVinci Resolve que imita las mesas de me
 
 Es el port del prototipo DCTL (`reference/AnalogSEG.dctl`), con lo que el DCTL no podía hacer: **efectos temporales** (strobe, estelas, feedback), **logos y mapas desde archivo** y una interfaz organizada.
 
-- **Plataformas:** Linux x86_64 con render **CUDA**, y CPU multihilo como referencia y fallback. El backend Metal para macOS está pendiente.
+- **Plataformas:** Linux x86_64 con render **CUDA**, macOS Apple Silicon con render **Metal** (macOS 13 o superior), y CPU multihilo como referencia y fallback en ambas.
 - **Probado con:** DaVinci Resolve Studio 21.2.
 
 ---
@@ -19,7 +19,13 @@ cmake --build build -j
 ./tools/install.sh          # copia el bundle a /usr/OFX/Plugins (Linux) o /Library/OFX/Plugins (macOS)
 ```
 
-La primera vez, la carpeta de destino necesita permisos:
+En **macOS** hacen falta las Command Line Tools de Xcode (`xcode-select --install`) y CMake (`brew install cmake`). El build es el mismo y genera un bundle arm64 con el render Metal. Antes de abrir Resolve, comprueba Metal con:
+
+```bash
+cd build && ctest --output-on-failure      # incluye metal_vs_cpu: Metal contra CPU, render y motor temporal
+```
+
+La primera vez, la carpeta de destino necesita permisos (en macOS es `/Library/OFX/Plugins`):
 
 ```bash
 sudo mkdir -p /usr/OFX/Plugins/AnalogSEG.ofx.bundle
@@ -148,6 +154,8 @@ cd build && ctest
 | `custom_map_vs_python` | El SDF y el gradiente en C++ contra `seg_pattern.py`. |
 | `cuda_vs_cpu` | Todo el render en GPU contra CPU: modos, patrones, raster SD, linear light y mapas custom. |
 | `temporal_cuda_vs_cpu` | El motor temporal en VRAM contra el de RAM, incluidos el desalojo y el cambio de stream. |
+| `metal_vs_cpu` (macOS) | Render Metal, mapas custom y motor temporal Metal contra CPU. |
+| `metal_source_syntax` (Linux) | Comprueba que el código Metal generado se puede compilar. No hay compilador Metal en Linux, así que lo pasa por C++. |
 
 ## Estructura
 
@@ -155,6 +163,7 @@ cd build && ctest
 src/core/      matemática portable (C subset: C++ / CUDA / Metal): seg_math.h, temporal_math.h, seg_params.h
 src/cpu/       render CPU, motor temporal + backend CPU, carga de mapas custom (stb_image, tinyexr)
 src/cuda/      kernels CUDA y backend temporal en VRAM
+src/metal/     kernels Metal (MSL compilado en runtime) y backend temporal Metal
 src/ofx/       plugin OFX (parámetros, presets, visibilidad, dispatch)
 tests/         golden, tests y herramientas
 reference/     DCTL original, seg_pattern.py, harness

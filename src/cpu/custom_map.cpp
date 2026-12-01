@@ -298,7 +298,12 @@ std::shared_ptr<const CustomMap> getCustomMap(const std::string& rawPath, const 
         return nullptr;
     }
     char opt[160];
-    std::snprintf(opt, sizeof opt, "|%ld.%09ld|%lld|%d|%d|%.4f|%d|%.4f", (long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec,
+#ifdef __APPLE__
+    const struct timespec mt = st.st_mtimespec;
+#else
+    const struct timespec mt = st.st_mtim;
+#endif
+    std::snprintf(opt, sizeof opt, "|%ld.%09ld|%lld|%d|%d|%.4f|%d|%.4f", (long)mt.tv_sec, (long)mt.tv_nsec,
                   (long long)st.st_size, o.kind, o.size, o.threshold, (int)o.invert, o.pad);
     const std::string key = path + opt;
 

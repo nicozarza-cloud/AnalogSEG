@@ -17,6 +17,10 @@ add_library(ofxsupport STATIC ${OFX_SUPPORT_SRC})
 target_include_directories(ofxsupport PUBLIC ${OFX_DIR}/include ${OFX_DIR}/Support/include)
 
 if(APPLE)
+  if(NOT CMAKE_OSX_ARCHITECTURES)
+    set(CMAKE_OSX_ARCHITECTURES arm64)
+  endif()
+  set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Metal 3 (gpuAddress)")
   set(OFX_ARCH_DIR MacOS)
 else()
   set(OFX_ARCH_DIR Linux-x86-64)
@@ -104,4 +108,49 @@ if(CMAKE_CUDA_COMPILER)
   target_link_libraries(test_temporal_cuda PRIVATE segcore segcuda)
   add_test(NAME temporal_cuda_vs_cpu COMMAND test_temporal_cuda)
   message(STATUS "AnalogSEG: CUDA renderer enabled (${CMAKE_CUDA_COMPILER})")
+endif()
+
+# ---------------------------------------------------------------- Metal (macOS)
+# The MSL source is the portable core + kernels concatenated into a string
+# (compiled at runtime by the host's device, like Resolve's sample).
+set(SEG_METAL_SOURCES
+  ${CMAKE_SOURCE_DIR}/src/core/seg_params.h
+  ${CMAKE_SOURCE_DIR}/src/core/seg_math.h
+  ${CMAKE_SOURCE_DIR}/src/core/temporal_math.h
+  ${CMAKE_SOURCE_DIR}/src/metal/seg_metal_args.h
+  ${CMAKE_SOURCE_DIR}/src/metal/seg_kernels.metal)
+set(SEG_METAL_GEN ${CMAKE_BINARY_DIR}/generated)
+string(REPLACE ";" "|" SEG_METAL_SOURCES_ARG "${SEG_METAL_SOURCES}")
+add_custom_command(
+  OUTPUT ${SEG_METAL_GEN}/seg_metal_source.h ${SEG_METAL_GEN}/seg_combined.metal
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${SEG_METAL_GEN}
+  COMMAND ${CMAKE_COMMAND} "-DSEG_METAL_SOURCES=${SEG_METAL_SOURCES_ARG}"
+          -DSEG_METAL_OUT=${SEG_METAL_GEN}/seg_combined.metal
+          -DSEG_METAL_HEADER=${SEG_METAL_GEN}/seg_metal_source.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/EmbedMetal.cmake
+  DEPENDS ${SEG_METAL_SOURCES} ${CMAKE_SOURCE_DIR}/cmake/EmbedMetal.cmake
+  COMMENT "Embedding Metal source"
+  VERBATIM)
+add_custom_target(seg_metal_source ALL DEPENDS ${SEG_METAL_GEN}/seg_metal_source.h)
+
+if(APPLE)
+  enable_language(OBJCXX)
+  add_library(segmetal STATIC src/metal/render_metal.mm ${SEG_METAL_GEN}/seg_metal_source.h)
+  add_dependencies(segmetal seg_metal_source)
+  target_include_directories(segmetal PUBLIC src/core src/cpu src/metal PRIVATE ${SEG_METAL_GEN})
+  target_compile_options(segmetal PRIVATE -fno-objc-arc)
+  target_link_libraries(segmetal PUBLIC "-framework Metal" "-framework Foundation")
+  target_compile_definitions(AnalogSEG PRIVATE SEG_WITH_METAL=1)
+  target_link_libraries(AnalogSEG PRIVATE segmetal)
+  add_executable(test_metal tests/test_metal.mm)
+  target_include_directories(test_metal PRIVATE tests)
+  target_compile_options(test_metal PRIVATE -fno-objc-arc)
+  target_link_libraries(test_metal PRIVATE segcore segmetal)
+  add_test(NAME metal_vs_cpu COMMAND test_metal)
+else()
+  # No Metal compiler on Linux: check the generated MSL as C++ through a shim that
+  # maps the Metal qualifiers. Catches most porting mistakes before testing on a Mac.
+  add_test(NAME metal_source_syntax
+    COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -fsyntax-only -Wno-attributes -Werror=return-type
+            -include ${CMAKE_SOURCE_DIR}/tests/metal_shim.h -x c++ ${SEG_METAL_GEN}/seg_combined.metal)
 endif()

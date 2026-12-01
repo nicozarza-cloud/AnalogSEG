@@ -17,4 +17,5 @@ for b in "${@:-AnalogSEG}"; do
   done
   echo "installed $DEST/$b.ofx.bundle"
 done
-pgrep -f /opt/resolve/bin/resolve >/dev/null && echo "Resolve is running: restart it to load the new build." || true
+if [[ "$(uname)" == Darwin ]]; then RESOLVE_PROC="DaVinci Resolve.app/Contents/MacOS/Resolve"; else RESOLVE_PROC=/opt/resolve/bin/resolve; fi
+pgrep -f "$RESOLVE_PROC" >/dev/null && echo "Resolve is running: restart it to load the new build." || true
